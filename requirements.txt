@@ -1,0 +1,5 @@
+# The official Claude Agent SDK (runs your own logged-in Claude Code; bundles the CLI) and the HTTP server.
+claude-agent-sdk>=0.2.189
+aiohttp>=3.9
+# This PC's load and the compute desk's core reservation.
+psutil>=5.9

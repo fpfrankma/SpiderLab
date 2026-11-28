@@ -1,0 +1,48 @@
+{
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8770
+  },
+  "projects": {
+    "example": {
+      "name": "Example Lab",
+      "repos": [
+        "example-research"
+      ],
+      "default_repo": "example-research",
+      "lab": {
+        "branch": "lab",
+        "require_formal": true
+      }
+    }
+  },
+  "repos": {
+    "example-research": {
+      "url": "https://github.com/your-name/example-research.git",
+      "base": "main"
+    }
+  },
+  "providers": {
+    "claude": {
+      "models": [
+        "default",
+        "opus",
+        "sonnet",
+        "haiku"
+      ],
+      "permission_mode": "auto"
+    },
+    "codex": {
+      "sandbox": "workspace-write",
+      "approval_policy": "on-request",
+      "approvals_reviewer": "auto_review",
+      "allow_credits": false
+    },
+    "manual": {
+      "targets": [
+        "ChatGPT app",
+        "Claude app"
+      ]
+    }
+  }
+}
