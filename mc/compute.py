@@ -113,7 +113,8 @@ class Compute:
         load, cores = self.cpu()
         out.update(cpus=psutil.cpu_count(), load=load, cores=cores, mem=round(psutil.virtual_memory().percent))
         roots = self._procs(c.get("worker_match", ""))
-        out["worker"] = {"running": bool(roots), "procs": len(self._tree(roots)), "configured": bool(c.get("worker_start"))}
+        out["worker"] = {"running": bool(roots), "procs": len(self._tree(roots)), "configured": bool(c.get("worker_start")),
+                         "lab": c.get("worker_lab")}  # the lab this PC's farm worker serves (config `compute.worker_lab`)
         jobs = []
         for j in c.get("math_jobs") or []:
             d, ps = Path(j.get("dir", "")), self._procs(j.get("match", ""))

@@ -43,7 +43,7 @@ SPECS += [
                     "secondary direction. Spider Lab starts queued steps in the director's order whenever the daily "
                     "limits and each plan's weekly pace allow.",
      "schema": {"type": "object", "properties": {
-         "question": {"type": "string", "description": "The question id, e.g. Q-048"},
+         "question": {"type": "string", "description": "The question id, e.g. Q-012"},
          "assignment": {"type": "string", "description": "The concrete task and what counts as done"},
          "provider": {"type": "string", "description": "codex or claude (default codex)"},
          "load": {"type": "string", "description": "what it mostly uses: tokens (default), cpu (a search or computation this PC runs once set up), or both"},

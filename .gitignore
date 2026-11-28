@@ -1,3 +1,20 @@
 __pycache__/
 *.pyc
 .DS_Store
+.venv/
+
+# Never commit local state, credentials or transcripts (Spider Lab keeps them in ~/.mission-control, outside the repo)
+.env
+.env.*
+*.pem
+*.key
+token
+config.local.json
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.log
+*.jsonl
+.mc-uploads/
+transcripts/

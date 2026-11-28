@@ -285,7 +285,7 @@ Work in the repository's `lean/` Lake project. Lean and Mathlib are pinned (`lea
 Mathlib comes prebuilt in `lean/.lake/packages`, shared with other sessions: never change the pins, never run `lake
 update` or `lake exe cache get`, never build or edit Mathlib. Build with `lake build` from `lean/`.
 
-Put each result in its own module under `lean/PrivateMath/` (e.g. `PrivateMath/{qmod}/...`), with the informal claim
+Put each result in its own module under `lean/{lib}/` (e.g. `{lib}/{qmod}/...`), with the informal claim
 quoted in a comment beside its theorem, and register every theorem in `lean/formal-claims.json`, a list of
 {{"claim": "{qid}:C<n>", "part": "<which part, if not all of it>", "scope": "full" | "part", "theorem": "<full name>",
 "module": "<module>"}}.
@@ -324,7 +324,7 @@ question {qid} ({title}). Lean's kernel checks the proofs; your only question is
 exactly what its informal claim says. Assume it doesn't until you have checked.
 
 Read `lean/formal-claims.json`. For each entry, read the theorem's statement and every definition it depends on in the
-lab's own files under `lean/PrivateMath/` (and the Mathlib definitions it uses, where their meaning matters). Compare
+lab's own files under `lean/{lib}/` (and the Mathlib definitions it uses, where their meaning matters). Compare
 with the claim below: the objects and their encodings (finite types, labels, ℕ vs ℚ vs ℝ), each definition (graphs,
 cycles as subgraphs, planarity, independence, weights, fractional colourings), quantifiers and their order, hypotheses
 (missing, extra or vacuous), boundary cases, and whether the statement is weaker than the claim. A statement of part
@@ -1000,7 +1000,7 @@ class Manager:
         defs = "\n".join(f"- {t}: {(gloss[str(t).lower()].get('sections') or {}).get('Definition', '')}" for t in q.get("terms") or []
                          if str(t).lower() in gloss)
         background = "\n\n".join(x for x in (defs, sec.get("Established before us"), sec.get("Prerequisites")) if x) or "(none recorded)"
-        prompt = LAB_CHECK[kind].format(lab=s["name"], qid=qid, qmod=re.sub(r"\W", "", qid), title=q.get("title", ""), standing=q.get("standing") or "unknown",
+        prompt = LAB_CHECK[kind].format(lab=s["name"], qid=qid, qmod=re.sub(r"\W", "", qid), lib=self._lean_lib(s), title=q.get("title", ""), standing=q.get("standing") or "unknown",
                                         statement=sec.get("Statement") or "(not stated)", claims=claims, background=background,
                                         results="\n\n".join(x for x in (sec.get("Our results"), sec.get("Technical")) if x) or "(none recorded)",
                                         evidence=evidence)
@@ -1041,6 +1041,13 @@ class Manager:
                               relation="investigation", target=f"lab:{pid}:{qid}", base=s["base"],
                               mode="auto" if provider == "claude" else None)
         return {"session": r["id"]}
+
+    def _lean_lib(self, spec: dict) -> str:
+        """The lab repository's Lean library, from `lean/lakefile.toml` on its base branch ("Lab" when there is none)."""
+        r = subprocess.run(["git", "show", f"origin/{spec['base']}:lean/lakefile.toml"], cwd=str(self.cfg.dir / "repos" / spec["repo"]),
+                           capture_output=True, text=True, encoding="utf-8", errors="replace")
+        m = re.search(r'\[\[lean_lib\]\]\s*name\s*=\s*"([^"]+)"', r.stdout or "") or re.search(r'(?m)^name\s*=\s*"([^"]+)"', r.stdout or "")
+        return m.group(1) if r.returncode == 0 and m else "Lab"
 
     def _formalizer(self, pid: str, qid: str) -> str | None:
         """The provider of the latest formalization of a question: its statement audit runs on the other family."""

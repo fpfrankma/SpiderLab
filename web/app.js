@@ -1253,7 +1253,11 @@ function scoreHtml() {
 }
 // Compact counts for narrow tables (the exact figure is in the cell's tooltip), a lab as its tag, a plan window by name.
 const bigN = (n) => { n = +n || 0; const a = Math.abs(n); return a >= 1e9 ? (n / 1e9).toFixed(1) + "B" : a >= 1e6 ? (n / 1e6).toFixed(1) + "M" : a >= 1e4 ? Math.round(n / 1e3) + "K" : n.toLocaleString(); };
-const labTag = (id) => id === "tcg" || id === "math" ? `<span class="m-lab ${id}">${id === "tcg" ? "TCG" : "Math"}</span>` : esc(projName(id) || id);
+// A lab as its tag: the project's own short tag (`tag` or `prefix` in its PROJECT.md, else its id), coloured by its
+// place in the project list, so the page names no particular lab.
+const labIdx = (id) => S.projects.findIndex((p) => p.id === id);
+const labShort = (id) => { const p = S.projects.find((x) => x.id === id) || {}; return String(p.tag || p.prefix || id || ""); };
+const labTag = (id) => labIdx(id) >= 0 ? `<span class="m-lab c${labIdx(id) % 4}">${esc(labShort(id))}</span>` : esc(projName(id) || id);
 const WINDOW_NAME = { seven_day: "7 d", five_hour: "5 h", seven_day_opus: "7 d, Opus", seven_day_sonnet: "7 d, Sonnet" };
 const winName = (k) => WINDOW_NAME[k] || String(k || "plan").replace(/_/g, " ");
 // The Compute page, each figure once: jobs and machines (with this PC's disk), each plan's card (its weekly pace and
@@ -1452,7 +1456,9 @@ setInterval(() => { if (view === "usage" && document.visibilityState === "visibl
 function computeHtml() {
   const c = COMPUTE, farm = (S.usage || {}).farm || {};
   const remote = (farm.workers || []).filter((w) => w.name !== "pc");
-  const lab = (l) => `<span class="m-lab ${l}">${l === "tcg" ? "TCG" : "Math"}</span>`;
+  // the farm worker's lab (config compute.worker_lab, else the first project) and the lab of this PC's local jobs
+  const farmLab = (c && c.worker && c.worker.lab) || (S.projects[0] || {}).id, jobLab = ((c && c.jobs) || []).map((j) => j.lab).find(Boolean);
+  const resName = jobLab ? projName(jobLab) : "local jobs";
   const dur = (t) => t < 90 ? t + " s" : t < 5400 ? Math.round(t / 60) + " min" : Math.round(t / 360) / 10 + " h";
   let pc = `<div class="machine"><div class="m-head"><b>This PC</b><span class="tiny muted">loading…</span></div></div>`;
   if (c && !c.available) pc = `<div class="machine"><div class="m-head"><b>This PC</b></div><p class="small muted">This PC's controls need psutil in Spider Lab's environment.</p></div>`;
@@ -1460,11 +1466,11 @@ function computeHtml() {
     const reserved = (i) => c.reserve > 0 && i >= c.cpus - c.reserve;
     const h = S.host || {}, low = h.disk_free_gb != null && h.disk_free_gb < 20;  // below 20 GB free, queued steps wait
     pc = `<div class="machine"><div class="m-head"><b>This PC</b><span class="tiny muted">${c.cpus} cores · CPU ${Math.round(c.load)}% · memory ${c.mem}%${h.disk_free_gb != null ? ` · <span class="${low ? "bad" : ""}" title="${low ? "below 20 GB free, queued steps wait" : ""}">disk ${h.disk_free_gb} GB free</span>` : ""}</span></div>
-      <div class="cores" aria-label="Load per core">${(c.cores || []).map((v, i) => `<i class="${reserved(i) ? "math" : ""}" style="--v:${Math.round(v)}%" title="core ${i}: ${Math.round(v)}%${reserved(i) ? " · reserved for math" : ""}"></i>`).join("")}</div>
-      <div class="m-row">${lab("tcg")}<span class="grow">Farm worker <b>${c.worker.running ? "running" : "stopped"}</b>${c.worker.running ? ` <span class="tiny muted">${c.worker.procs} processes${c.reserve ? `, cores 0–${c.cpus - c.reserve - 1}` : ""}</span>` : ""}</span>
+      <div class="cores" aria-label="Load per core">${(c.cores || []).map((v, i) => `<i class="${reserved(i) ? "res" : ""}" style="--v:${Math.round(v)}%" title="core ${i}: ${Math.round(v)}%${reserved(i) ? " · reserved for " + esc(resName) : ""}"></i>`).join("")}</div>
+      <div class="m-row">${farmLab ? labTag(farmLab) : ""}<span class="grow">Farm worker <b>${c.worker.running ? "running" : "stopped"}</b>${c.worker.running ? ` <span class="tiny muted">${c.worker.procs} processes${c.reserve ? `, cores 0–${c.cpus - c.reserve - 1}` : ""}</span>` : ""}</span>
         ${c.worker.configured || c.worker.running ? `<button class="small" data-compute="${c.worker.running ? "worker_stop" : "worker_start"}">${c.worker.running ? "Stop" : "Start"}</button>` : ""}</div>
-      <div class="m-row m-reserve">${lab("math")}<span class="grow">Cores reserved for math <b data-reserve-v>${c.reserve}</b><span class="tiny muted m-hint">${c.reserve ? "the farm worker stays off them" : "none: both labs share every core"}</span></span>
-        <input type="range" min="0" max="${c.cpus - 2}" step="1" value="${c.reserve}" data-reserve aria-label="Cores reserved for math"></div>
+      <div class="m-row m-reserve">${jobLab ? labTag(jobLab) : ""}<span class="grow">Cores reserved for ${esc(resName)} <b data-reserve-v>${c.reserve}</b><span class="tiny muted m-hint">${c.reserve ? "the farm worker stays off them" : "none: every core is shared"}</span></span>
+        <input type="range" min="0" max="${c.cpus - 2}" step="1" value="${c.reserve}" data-reserve aria-label="Cores reserved for ${esc(resName)}"></div>
     </div>`;
   }
   const others = remote.length ? `<div class="machine"><div class="m-head"><b>Farm machines</b><span class="tiny muted">read-only here</span></div>
@@ -1607,17 +1613,22 @@ function jobsHtml() {
   }
   const NAMES = { "mut-full": "Mutation testing (H1)", "fuzz": "Fuzz campaign", "selfplay": "Self-play" };
   const bar = (pct, cls = "") => `<div class="job-bar"><span class="${cls}" style="width:${Math.max(0, Math.min(100, pct))}%"></span></div>`;
-  const tcg = [...groups.values()].filter((g) => g.open || g.done < g.total).map((g) => { const pct = 100 * g.done / g.total;
+  const farmRows = [...groups.values()].filter((g) => g.open || g.done < g.total).map((g) => { const pct = 100 * g.done / g.total;
     return `<details class="job" data-k="job-${esc(g.key)}" ${openPref("job-" + g.key, false)}><summary><span class="job-name">${esc(NAMES[g.key] || NAMES[g.key.split("-")[0]] || g.key)}</span><span class="job-pct">${pct.toFixed(0)}%</span>
       ${bar(pct)}<span class="tiny muted">${g.done.toLocaleString()} of ${g.total.toLocaleString()} shards · ${g.batches.length} batch${g.batches.length > 1 ? "es" : ""}${g.running ? ` · ${g.running} running` : ""}${g.failed ? ` · <span class="warnt">${g.failed} failed</span>` : ""}</span></summary>
       ${g.batches.map((b) => `<div class="job-sub"><span class="tiny">batch ${esc(b.id)} ${esc(b.name)}</span>${bar(100 * (b.done || 0) / b.total)}<span class="tiny muted">${b.done || 0}/${b.total}</span></div>`).join("")}</details>`; });
-  const math = (c.jobs || []).map((j) => { const pct = j.cpu_h != null && j.cap_cpu_hours ? 100 * j.cpu_h / j.cap_cpu_hours : null;
+  const jobRows = (c.jobs || []).map((j) => { const pct = j.cpu_h != null && j.cap_cpu_hours ? 100 * j.cpu_h / j.cap_cpu_hours : null;
     const btn = j.running ? `<button class="small" data-compute="job_stop" data-job="${esc(j.name)}" data-resumable="${j.resumable ? 1 : 0}">Stop</button>`
       : j.can_start ? `<button class="small" data-compute="job_start" data-job="${esc(j.name)}">Start</button>` : "";
     return `<div class="job"><div class="job-row"><span class="job-name">${esc(j.name)}</span><span class="job-pct">${pct == null ? "—" : pct.toFixed(0) + "%"}</span></div>
-      ${pct == null ? "" : bar(pct, "math")}<span class="tiny muted">${j.running ? (j.stopping ? "stopping" : "running on this PC") : "stopped"}${j.cpu_h != null ? ` · ${j.cpu_h.toFixed(1)} of ${j.cap_cpu_hours || "?"} CPU-hours per solver, ${j.workers} solver${j.workers > 1 ? "s" : ""}` : ""} · ends early with a result</span>
+      ${pct == null ? "" : bar(pct, "c" + Math.max(0, labIdx(j.lab)) % 4)}<span class="tiny muted">${j.running ? (j.stopping ? "stopping" : "running on this PC") : "stopped"}${j.cpu_h != null ? ` · ${j.cpu_h.toFixed(1)} of ${j.cap_cpu_hours || "?"} CPU-hours per solver, ${j.workers} solver${j.workers > 1 ? "s" : ""}` : ""} · ends early with a result</span>
       <div class="job-ctl">${(j.last || []).length ? `<details class="job-log" data-k="joblog-${esc(j.name)}" ${openPref("joblog-" + j.name, false)}><summary>Latest log lines</summary>${j.last.map((x) => `<code>${esc(x)}</code>`).join("")}</details>` : "<span></span>"}${btn}</div></div>`; });
-  const col = (title, cls, rows) => `<div class="job-col"><div class="job-head"><span class="m-lab ${cls}">${title}</span></div>${rows.join("") || '<div class="empty">No long jobs running.</div>'}</div>`;
+  // one column per lab: the farm's batches under the farm worker's lab, this PC's jobs under their own
+  const farmLab = (c.worker || {}).lab || (S.projects[0] || {}).id;
+  const rows = new Map(S.projects.map((p) => [p.id, []]));
+  if (farmLab) rows.set(farmLab, [...(rows.get(farmLab) || []), ...farmRows]);
+  (c.jobs || []).forEach((j, k) => { const l = j.lab || farmLab; rows.set(l, [...(rows.get(l) || []), jobRows[k]]); });
+  const col = (id, list) => `<div class="job-col"><div class="job-head">${labTag(id)}</div>${list.join("") || '<div class="empty">No long jobs running.</div>'}</div>`;
   return `<section class="jobs"><div class="board-head"><h2>Jobs</h2><span class="tiny muted">long-running work by lab</span></div>
-    <div class="job-cols">${col("TCG", "tcg", tcg)}${col("Math", "math", math)}</div></section>`;
+    <div class="job-cols">${[...rows].map(([id, list]) => col(id, list)).join("")}</div></section>`;
 }

@@ -301,12 +301,12 @@ class MCTest(unittest.IsolatedAsyncioTestCase):
         # a formalization's verdict is Spider Lab's kernel check, not what the agent says; its statement audit runs
         # on the other model family
         from unittest import mock
-        passed = {"ok": True, "problems": [], "log": "", "entries": [{"claim": "Q-001:C1", "scope": "full", "theorem": "PrivateMath.T",
-                                                                       "module": "PrivateMath.T", "ok": True, "axioms": ["propext"], "problems": []}]}
+        passed = {"ok": True, "problems": [], "log": "", "entries": [{"claim": "Q-001:C1", "scope": "full", "theorem": "Lab.T",
+                                                                       "module": "Lab.T", "ok": True, "axioms": ["propext"], "problems": []}]}
         with mock.patch("mc.core.formal.check", return_value=passed) as kc:
             fz = (await self.m.lab_check("lab", labs, "Q-001", "formalization", "codex"))["session"]
             self.assertIn("LEAN 4 FORMALIZATION", self.ctx.db.events(fz)[0]["data"]["text"])
-            self.assertIn("PrivateMath/Q001/", self.ctx.db.events(fz)[0]["data"]["text"])
+            self.assertIn("under `lean/Lab/` (e.g. `Lab/Q001/...`)", self.ctx.db.events(fz)[0]["data"]["text"])  # lakefile's library, else Lab
             await self.until(lambda: self.ctx.db.session(fz)["verdict"] == "confirmed")
             self.assertTrue(kc.called)
         self.assertTrue(any("Kernel check: passed" in (e["data"].get("text") or "") for e in self.ctx.db.events(fz)))
@@ -1091,16 +1091,16 @@ class MCTest(unittest.IsolatedAsyncioTestCase):
         wt = self.tmp / "fwt"
         self.assertIn("no lean/ Lake project in this worktree", formal.check(self.tmp, wt, {})["problems"])
         (wt / "lean").mkdir(parents=True)
-        (wt / "lean" / "lakefile.toml").write_text('name = "PrivateMath"\n')
+        (wt / "lean" / "lakefile.toml").write_text('name = "Lab"\n')
         (wt / "lean" / "lean-toolchain").write_text("leanprover/lean4:v4.99.0\r\n")
         r = formal.check(self.tmp, wt, {"lean-toolchain": b"leanprover/lean4:v4.99.0\n"})
         self.assertFalse(r["ok"])
         self.assertEqual(r["problems"], ["nothing registered in lean/formal-claims.json"])  # line endings don't count as a change
         r = formal.check(self.tmp, wt, {"lean-toolchain": b"leanprover/lean4:v4.37.0-rc1\n"})
         self.assertTrue(any("differs from the lab's pinned one" in p for p in r["problems"]))
-        (wt / "lean" / "formal-claims.json").write_text(json.dumps([{"claim": "Q-1:C1", "theorem": "PrivateMath.A.t", "module": "PrivateMath.A"}]))
+        (wt / "lean" / "formal-claims.json").write_text(json.dumps([{"claim": "Q-1:C1", "theorem": "Lab.A.t", "module": "Lab.A"}]))
         r = formal.check(self.tmp, wt, {"lean-toolchain": b"leanprover/lean4:v4.99.0"})
-        self.assertEqual(r["entries"][0]["problems"], ["module PrivateMath.A has no file"])
+        self.assertEqual(r["entries"][0]["problems"], ["module Lab.A has no file"])
         self.assertIn("Kernel check: FAILED.", formal.summary(r))
         q = {"id": "Q-9", "standing": "reviewed", "sections": {"Claims": "C1: a\nC2: b\nC3: c",
              "Verification": "- C1: adversarial audit by Fable, confirmed\n- C2: evidence reproduction, confirmed\n"

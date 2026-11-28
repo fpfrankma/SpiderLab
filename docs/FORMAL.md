@@ -34,12 +34,12 @@ on a question's page.
 
 **`formalization`**
 - The agent works in its worktree's `lean/` project. Each result goes in its own module under
-  `lean/PrivateMath/<Q>/`, with the informal claim quoted beside its theorem.
+  `lean/<Lib>/<Q>/` (`<Lib>` is the project's Lean library), with the informal claim quoted beside its theorem.
 - Each theorem is registered in `lean/formal-claims.json`:
 
   ```json
-  [{"claim": "Q-048:C5", "part": "the 218-vertex instance: chi_f = 285/88", "scope": "part",
-    "theorem": "PrivateMath.Q048.B3.chiF_eq", "module": "PrivateMath.Q048.Example218"}]
+  [{"claim": "Q-012:C2", "part": "the n = 7 instance", "scope": "part",
+    "theorem": "Lab.Q012.instance7", "module": "Lab.Q012.Instance7"}]
   ```
 
 - `scope` is `full` when the theorem is the whole claim, and `part` when it is a stated part of it.
@@ -81,7 +81,7 @@ For each registered theorem:
 The result goes to the steward with the agent's report, and is shown in the session as "Kernel check: passed/FAILED"
 with each theorem's axioms.
 
-Large finite facts (a 218-vertex graph's planarity witness, independence bounds, certificates) must be proved by
+Large finite facts (a big graph's planarity witness, independence bounds, certificates) must be proved by
 `decide` or by reflection: a checker function proved correct, then run by the kernel. That is slower to write than
 `native_decide`, but it leaves nothing to trust beyond the kernel.
 

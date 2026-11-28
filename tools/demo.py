@@ -6,6 +6,9 @@ It copies the live database and config into its own home, so the real sessions s
 history, but every agent is a stand-in: Codex is tests/fake_codex.py and Claude is the tests' FakeClaude.
 Nothing it does reaches a real Claude Code session, Codex thread, repository remote, or this PC's processes, and it
 runs no background loops (no autopilot, wake-ups or repository refresh).
+
+It shows your real sessions and research: don't share a recording, screenshot or the demo's database without
+checking what's on screen. (Public screenshots come from synthetic data, never from this.)
 """
 from __future__ import annotations
 

@@ -40,7 +40,7 @@ DEFAULTS = {
                   "approval_policy": "on-request", "approvals_reviewer": "auto_review", "allow_credits": False},
         "manual": {"enabled": True, "targets": ["ChatGPT app", "Claude app"]},
     },
-    "farm": {"server": None, "token_from": "~/.tcg-farm.json", "poll_seconds": 120},
+    "farm": {"server": None, "token_from": "~/.farm.json", "poll_seconds": 120},
     # Who checks by default, per verification mode: a different family from the labs' GPT-6.2 researchers.
     "lab_checks": {"audit": {"provider": "claude", "model": "claude-fable-5-1"},
                    "derivation": {"provider": "claude", "model": "claude-fable-5-1"},

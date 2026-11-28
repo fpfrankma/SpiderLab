@@ -734,12 +734,13 @@ a.btnlink:hover { background: var(--raised); text-decoration: none; color: var(-
 .m-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; } .m-head b { font: 500 16px var(--serif); }
 .cores { display: grid; grid-template-columns: repeat(auto-fit, minmax(14px, 1fr)); gap: 3px; height: 46px; align-items: end; }
 .cores i { display: block; height: 100%; border-radius: 2px; background: linear-gradient(to top, var(--accent) var(--v), var(--sunken) var(--v)); border: 1px solid var(--hair); }
-.cores i.math { border-color: rgba(161, 172, 145, .7); background: linear-gradient(to top, var(--sage) var(--v), var(--sunken) var(--v)); }
+.cores i.res { border-color: rgba(161, 172, 145, .7); background: linear-gradient(to top, var(--sage) var(--v), var(--sunken) var(--v)); }
 .m-row { display: flex; align-items: center; gap: 10px; font-size: 14px; flex-wrap: wrap; border-top: 1px solid var(--hair); padding-top: 8px; }
 .m-row input[type=range] { width: 180px; accent-color: var(--sage); }
 .m-log { display: block; margin-top: 2px; font-family: var(--mono); font-size: 11px; overflow-wrap: anywhere; }
 .m-lab { font: 600 10px/1 var(--sans); letter-spacing: .08em; text-transform: uppercase; padding: 3px 6px; border-radius: 3px; border: 1px solid var(--border); color: var(--text-3); flex: none; }
-.m-lab.tcg { color: var(--accent); border-color: var(--brass-dim); } .m-lab.math { color: var(--sage); border-color: rgba(161, 172, 145, .45); }
+.m-lab.c0 { color: var(--accent); border-color: var(--brass-dim); } .m-lab.c1 { color: var(--sage); border-color: rgba(161, 172, 145, .45); }
+.m-lab.c2 { color: var(--slate); border-color: rgba(147, 161, 166, .45); } .m-lab.c3 { color: var(--mauve); border-color: rgba(173, 155, 168, .45); }
 
 /* weekly pace: the plan's use against the even line (100/7 a day) */
 .pace-card { margin-bottom: 18px; display: grid; gap: 12px; }
@@ -824,7 +825,7 @@ button, a, summary, input, select, label { touch-action: manipulation; }
 .job-row, .job > summary { grid-template-columns: 1fr auto; } .job-row { display: grid; }
 .job-name { font-size: 14.5px; color: var(--text); } .job-pct { font: 400 18px var(--serif); color: var(--text); text-align: right; }
 .job-bar { grid-column: 1 / -1; height: 8px; background: var(--sunken); border: 1px solid var(--hair); border-radius: 3px; overflow: hidden; }
-.job-bar span { display: block; height: 100%; background: var(--accent); } .job-bar span.math { background: var(--sage); }
+.job-bar span { display: block; height: 100%; background: var(--accent); } .job-bar span.c1 { background: var(--sage); } .job-bar span.c2 { background: var(--slate); } .job-bar span.c3 { background: var(--mauve); }
 .job > summary .tiny { grid-column: 1 / -1; }
 .job-sub { display: grid; grid-template-columns: 1fr 90px auto; gap: 8px; align-items: center; margin-left: 10px; } .job-sub .job-bar { grid-column: auto; height: 6px; }
 

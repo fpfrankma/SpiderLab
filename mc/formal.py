@@ -7,8 +7,8 @@ junction on Windows), so no session downloads, rebuilds or edits Mathlib.
 
 What is formalized is listed in `lean/formal-claims.json`:
 
-    [{"claim": "Q-048:C5", "part": "the 218-vertex instance: chi_f(B_2) = 285/88", "scope": "part",
-      "theorem": "PrivateMath.Q048.B2.chiF_eq", "module": "PrivateMath.Q048.Example218"}]
+    [{"claim": "Q-012:C2", "part": "the n = 7 instance", "scope": "part",
+      "theorem": "Lab.Q012.instance7", "module": "Lab.Q012.Instance7"}]
 
 `scope` is "full" when the theorem is the whole claim and "part" when it is a named part of it (`part` says which).
 

@@ -328,7 +328,7 @@ class Labs:
         return out
 
     def claims_first_seen(self, pid: str, t0: float, t1: float) -> dict:
-        """Each claim's first standing written between two times, from the questions' git history: {"Q-048:C1":
+        """Each claim's first standing written between two times, from the questions' git history: {"Q-012:C1":
         "candidate"}. A claim created and raised inside a window counts from where it entered."""
         s = self.spec(pid)
         clone = self.cfg.dir / "repos" / s["repo"] if s else None
