@@ -1,6 +1,7 @@
 """A demo Spider Lab for working on the dashboard: a snapshot of the real sessions, stand-in agents.
 
-    python tools/demo.py [port]      (default 8771; data in ~/.mission-control-demo)
+    python tools/demo.py [port]                          (default 8771; data in ~/.mission-control-demo)
+    python tools/demo.py --synthetic [--rebuild] [port]  invented labs (tools/synthetic_lab.py), default port 8772
 
 It copies the live database and config into its own home, so the real sessions show up with their
 history, but every agent is a stand-in: Codex is tests/fake_codex.py and Claude is the tests' FakeClaude.
@@ -46,8 +47,20 @@ def snapshot():
 
 
 def main():
-    snapshot()
-    os.environ["MC_HOME"] = str(HOME)
+    synthetic = "--synthetic" in sys.argv  # invented labs (tools/synthetic_lab.py): safe to show anyone
+    home = Path.home() / ".spiderlab-synthetic" if synthetic else HOME
+    if synthetic:
+        if "--rebuild" in sys.argv or not (home / "mc.db").exists():
+            from tools.synthetic_lab import build as build_synthetic
+            build_synthetic(home)
+        cfg = json.loads((home / "config.json").read_text(encoding="utf-8"))
+        fake = home / "fake_codex.cmd"
+        fake.write_text(f'@"{sys.executable}" "{ROOT / "tests" / "fake_codex.py"}" %*\r\n')
+        cfg["providers"]["codex"]["cli_path"] = str(fake if os.name == "nt" else ROOT / "tests" / "fake_codex.py")
+        (home / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    else:
+        snapshot()
+    os.environ["MC_HOME"] = str(home)
     from aiohttp import web
 
     from mc.__main__ import build
@@ -62,7 +75,8 @@ def main():
             return None
 
     ctx = build(claude_factory=FakeClaude, claude_sessions=Sessions())
-    ctx.manager.recover()
+    if not synthetic:  # the synthetic lab keeps its "running" session running, for the screenshots
+        ctx.manager.recover()
 
     # This PC is real: the demo never sets the farm worker's cores, starts or stops it, or stops a math job. And no
     # background loops: they would dispatch and nudge the snapshot's sessions, and the repository refresh would fetch
@@ -71,8 +85,8 @@ def main():
         raise ValueError("the demo never touches this PC's processes")
     ctx.compute.apply, ctx.compute.act = (lambda: None), refuse
     app = make_app(ctx)
-    port = int(sys.argv[1]) if len(sys.argv) > 1 else 8771
-    print(f"Demo Spider Lab on http://127.0.0.1:{port}/  (data: {HOME})")
+    port = next((int(a) for a in sys.argv[1:] if a.isdigit()), 8772 if synthetic else 8771)
+    print(f"Demo Spider Lab on http://127.0.0.1:{port}/  (data: {home})")
     web.run_app(app, host="127.0.0.1", port=port, print=None)
 
 

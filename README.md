@@ -10,6 +10,22 @@ It runs on one machine, on the director's own Claude and ChatGPT subscriptions, 
 mathematics lab and a computational game-theory lab. One published output so far is a
 [new lower bound in extremal graph theory](https://github.com/fpfrankma/fractional-coloring-planar-graphs).
 
+![A lab in Spider Lab: what's running, the decision waiting on the director, the work queue](docs/screenshots/lab.png)
+
+<table>
+<tr>
+<td width="50%"><img src="docs/screenshots/question.png" alt="A research question: each claim's standing and how it was checked (proof checked, re-run, Lean)"><br><sub>A question's claims, each with its evidence standing and three separate verification marks.</sub></td>
+<td width="50%"><img src="docs/screenshots/session.png" alt="An agent session's transcript, with its tool runs folded"><br><sub>An agent's session: its report, its tool runs folded away.</sub></td>
+</tr>
+<tr>
+<td width="50%"><img src="docs/screenshots/scorecard.png" alt="The scorecard: each lab's last 7 days against the 7 before"><br><sub>The scorecard: results, cost, the director's load and autonomy, week against week.</sub></td>
+<td width="50%"><img src="docs/screenshots/compute.png" alt="Plan usage dials against the even weekly line"><br><sub>Each plan against its even weekly line; autopilot steers by it.</sub></td>
+</tr>
+</table>
+
+<sub>All screenshots come from a synthetic demo lab (`tools/synthetic_lab.py`): invented questions and sessions, no real
+research. Run it yourself with `python tools/demo.py --synthetic`.</sub>
+
 ## The idea in one picture
 
 ```
@@ -103,6 +119,9 @@ What Spider Lab enforces:
     .venv/bin/python -m mc doctor
     .venv/bin/python -m mc serve                     # http://127.0.0.1:8770
 
+To look around without any agents or logins, `python tools/demo.py --synthetic` serves the synthetic demo lab on
+http://127.0.0.1:8772/ (token: `synthetic-demo-token`), with stand-in agents.
+
 The first run copies `seed/` (an example configuration) into `~/.mission-control/`. Set `MC_HOME` to keep it
 elsewhere. Spider Lab keeps its own clones of each lab's repositories there, and one git worktree per session. It
 listens on 127.0.0.1 only. For a phone, `tailscale serve --bg 8770` publishes it over HTTPS to your tailnet; never
@@ -122,6 +141,7 @@ mc/compute.py, monitor.py  this machine's cores and jobs, plan usage, the farm (
 mc/web.py               HTTP API and live event stream (aiohttp)
 web/                    the page: no framework, no external requests, built for a phone first
 tests/                  end-to-end tests with stand-ins for both providers
+tools/synthetic_lab.py  the synthetic demo lab; tools/screenshots.py makes the README's screenshots from it
 docs/                   design notes: WORK (the queue), FORMAL (Lean), VISION
 ```
 

@@ -1213,6 +1213,7 @@ function scoreHtml() {
   if (!d) return `<div class="card"><p class="empty">Counting…</p></div>`;
   const labs = d.labs || [], was = d.known && d.known[0];
   const v = (l, k, w = 1) => (l.rows[k] || [0, 0])[w];
+  const vh = (l, k, w = 1) => (l.rows[k] || [null, null])[w];  // a median in hours: missing is "–", never 0
   const some = (l, k, text) => v(l, k) ? `${v(l, k)} ${text}` : "";
   // [label, value for a window, notes on this window, this window only]; a one-item entry starts a group.
   const ROWS = [["Results"],
@@ -1225,14 +1226,14 @@ function scoreHtml() {
     ["Tokens", (l, w) => bigN(v(l, "tokens", w))],
     ["A finished step", (l, w) => v(l, "tokens_per_step", w) == null ? "–" : bigN(v(l, "tokens_per_step", w)), () => ["median, its own sessions"]],
     ["You"],
-    ["Decisions answered", (l, w) => v(l, "decisions", w), (l) => [v(l, "decision_wait") != null ? `waited ${hrs(v(l, "decision_wait"))} (median)` : ""]],
+    ["Decisions answered", (l, w) => v(l, "decisions", w), (l) => [vh(l, "decision_wait") != null ? `waited ${hrs(vh(l, "decision_wait"))} (median)` : ""]],
     ["Decisions open", (l) => l.open_now, (l) => [l.open_now && l.oldest_open_h != null ? `oldest ${hrs(l.oldest_open_h)}` : ""], true],
     ["Your messages", (l, w) => v(l, "your_messages", w)],
     ["Your queue actions", (l, w) => v(l, "started_by_you", w) + v(l, "your_queue_actions", w), (l) => [some(l, "started_by_you", "started by you")]],
     ["On its own"],
     ["Agents at work", (l, w) => v(l, "busy_share", w) == null ? "–" : v(l, "busy_share", w) + "%", () => ["of the hours, a step running"]],
     ["Started by the queue", (l, w) => v(l, "started_by_queue", w)],
-    ["Queued, then ran", (l, w) => `${hrs(v(l, "queue_wait", w))} · ${hrs(v(l, "run_time", w))}`, () => ["median wait · until handed back"]],
+    ["Queued, then ran", (l, w) => `${hrs(vh(l, "queue_wait", w))} · ${hrs(vh(l, "run_time", w))}`, () => ["median wait · until handed back"]],
     ["Nudges needed", (l, w) => v(l, "nudges", w)],
     ["Interrupted or failed", (l, w) => v(l, "interrupted", w) + v(l, "failed_turns", w), (l) => [some(l, "recovered", "recovered without you")]]];
   const body = ROWS.map(([label, val, notes, nowOnly]) => !val ? `<tr class="sc-g"><th colspan="${labs.length + 1}">${label}</th></tr>`

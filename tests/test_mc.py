@@ -1034,6 +1034,28 @@ class MCTest(unittest.IsolatedAsyncioTestCase):
         db.x("update ledger set usd = 5 where session = 'c1'")
         self.assertEqual(DB(path).ledger()[1]["usd"], 5)  # never again
 
+    async def test_synthetic_demo_lab(self):
+        """The public demo's synthetic lab builds, passes its own registry checks, and gives the scorecard a week to compare."""
+        sys.path.insert(0, str(ROOT / "tools"))
+        import synthetic_lab
+        from mc import scorecard
+        from mc.labs import Labs
+        from mc.projects import Projects
+        from mc.db import DB
+        home = synthetic_lab.build(self.tmp / "synthetic")
+        cfg = Config(home)
+        labs, db = Labs(cfg, Projects(cfg)), DB(home / "mc.db")
+        checks = [s for s in db.sessions() if s.get("relation") == "verify" and s.get("verdict")]
+        for pid in ("comb", "games"):
+            d = labs.read(pid)
+            self.assertTrue(d["available"], pid)
+            self.assertEqual(labs.audit(pid, [c for c in checks if c["project"] == pid]), [], pid)
+        q1 = next(q for q in labs.read("comb")["questions"] if q["id"] == "Q-001")
+        self.assertEqual(q1["axes"]["C1"], {"informal": True, "computational": False, "formal": "part"})
+        card = scorecard.build(db, labs, cfg)
+        comb = next(x for x in card["labs"] if x["id"] == "comb")
+        self.assertEqual((card["known"], comb["rows"]["claims_up"], comb["rows"]["formal_passed"][1]), ([True, True], [1, 3], 1))
+
     async def test_restart_safety_and_blind_guard(self):
         """A step whose launch a crash cut short is adopted (or waits again), never launched twice; follow-ups queued
         before a restart still reach the agent; a blind derivation's file tools stay in its workspace."""
