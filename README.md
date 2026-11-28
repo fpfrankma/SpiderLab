@@ -93,8 +93,8 @@ What Spider Lab enforces:
 
 ## Running it
 
-    git clone https://github.com/fpfrankma/spiderlab.git
-    cd spiderlab
+    git clone https://github.com/fpfrankma/SpiderLab.git
+    cd SpiderLab
     python -m venv .venv
     .venv/bin/pip install -r requirements.txt        # Windows: .venv\Scripts\pip ...
     .venv/bin/python -m unittest discover -s tests   # end to end, with a fake app-server and a fake SDK client
