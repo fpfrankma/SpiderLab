@@ -13,15 +13,15 @@ mathematics lab and a computational game-theory lab. One published output so far
 ## The idea in one picture
 
 ```
-director â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ sets directions, answers decisions, publishes
-   â”‚  Lab page: "Right now", decisions inbox, work queue, findings and how each was verified
-Spider Lab â”€â”€â”€â”€â”€â”€â”€â”€â”€ persistent state (SQLite + git), scheduling, approvals, resources, publication gate
-   â”‚
-   â”œâ”€ lab steward (one agent per lab) â”€â”€ keeps the registry, queues the plan's next steps, records verdicts
-   â”œâ”€ research agents (Claude, Codex) â”€â”€ tasks under a research question, each in its own git worktree
-   â”œâ”€ independent checkers â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ blind derivation Â· adversarial audit Â· evidence reproduction Â·
-   â”‚                                     Lean formalization Â· statement audit (always another model family)
-   â””â”€ compute â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ this PC's cores for searches; a separate farm, monitored read-only
+director ─────────── sets directions, answers decisions, publishes
+   │  Lab page: "Right now", decisions inbox, work queue, findings and how each was verified
+Spider Lab ───────── persistent state (SQLite + git), scheduling, approvals, resources, publication gate
+   │
+   ├─ lab steward (one agent per lab) ── keeps the registry, queues the plan's next steps, records verdicts
+   ├─ research agents (Claude, Codex) ── tasks under a research question, each in its own git worktree
+   ├─ independent checkers ─────────── blind derivation · adversarial audit · evidence reproduction ·
+   │                                     Lean formalization · statement audit (always another model family)
+   └─ compute ───────────────────────── this PC's cores for searches; a separate farm, monitored read-only
 ```
 
 ## What it does
