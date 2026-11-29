@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <meta name="color-scheme" content="dark">
-<meta name="theme-color" content="#191817">
+<meta name="theme-color" content="#111318">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Spider Lab">
@@ -12,69 +12,91 @@
 <link rel="manifest" href="/static/manifest.json">
 <link rel="icon" href="/static/icon-192.png">
 <link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
-<link rel="stylesheet" href="/static/app.css">
+<link rel="stylesheet" href="/static/ui.css">
 </head>
 <body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="spider" viewBox="200 200 600 600">
+    <g fill="none" stroke="currentColor" stroke-width="32" stroke-linecap="round" stroke-linejoin="round">
+      <polyline points="528,438 640,300 742,252"/><polyline points="472,438 360,300 258,252"/>
+      <polyline points="534,456 690,384 790,404"/><polyline points="466,456 310,384 210,404"/>
+      <polyline points="534,474 686,504 774,600"/><polyline points="466,474 314,504 226,600"/>
+      <polyline points="526,490 640,590 700,734"/><polyline points="474,490 360,590 300,734"/>
+    </g>
+    <ellipse cx="500" cy="456" rx="60" ry="58" fill="currentColor"/><ellipse cx="500" cy="651" rx="90" ry="113" fill="currentColor"/>
+    <path d="M478 604h44l-22 40zM478 686h44l-22-40z" class="spider-mark"/>
+  </symbol>
+</svg>
+
 <div id="login" class="login" hidden>
-  <form id="login-form" class="card stack">
-    <div class="brand-big">Spider Lab</div>
-    <p class="muted small">On the server, <code>python -m mc token</code> prints the token. This browser remembers the login.</p>
-    <input id="token" type="password" autocomplete="current-password" placeholder="Token" required>
-    <button class="primary" type="submit">Connect</button>
+  <form id="login-form" class="login-card">
+    <div class="brand-big"><svg class="mark" aria-hidden="true"><use href="#spider"/></svg>Spider Lab</div>
+    <label class="field" for="token">Login code</label>
+    <input id="token" type="password" autocomplete="current-password" placeholder="Login code" required>
+    <p class="t2 small">On the PC, <code>python -m mc login-code</code> prints your login code. This browser remembers the login.</p>
+    <button class="btn primary" type="submit">Connect</button>
   </form>
 </div>
 
-<div id="app" class="app" data-view="chats" hidden>
-  <aside id="side" class="side">
-    <header class="side-head">
-      <a href="#" class="brand" data-home title="Home">Spider Lab <span id="conn" class="dot" title="live link"></span></a>
-      <span class="row" style="gap:6px"><button id="new-btn" class="primary small" title="New session">New</button></span>
-    </header>
-    <button class="jump" data-palette title="Jump to a session or action (Ctrl+K)"><span>Jump to…</span><kbd>Ctrl K</kbd></button>
-    <div id="side-stats" class="side-stats"></div>
-    <div class="side-filters">
-      <select id="f-project" aria-label="Project"><option value="">All projects</option></select>
-      <label class="small muted"><input type="checkbox" id="f-archived"> Archived</label>
+<div id="app" class="app" data-view="labs" hidden>
+  <aside class="side" aria-label="Spider Lab">
+    <div class="side-top">
+      <a href="#" class="brand" data-act="nav" data-nav="labs"><svg class="mark" aria-hidden="true"><use href="#spider"/></svg><span>Spider Lab</span></a>
+      <button class="icon-btn" data-act="new" title="New session" aria-label="New session" data-icon="plus" data-size="17"></button>
     </div>
-    <div id="needs" class="needs"></div>
-    <nav id="session-list" class="session-list"></nav>
+    <button class="jump" data-act="palette" title="Jump to a place, session or question (Ctrl+K)"><span data-icon="search" data-size="15"></span><span class="grow">Jump to…</span><kbd>Ctrl K</kbd></button>
+    <nav class="nav" aria-label="Places">
+      <button data-act="nav" data-nav="labs" data-icon="labs"><span class="grow">Labs</span><span data-count="labs"></span></button>
+      <button data-act="nav" data-nav="sessions" data-icon="sessions"><span class="grow">Sessions</span><span data-count="sessions"></span></button>
+      <button data-act="nav" data-nav="advisor" data-icon="advisor"><span class="grow">Advisor</span></button>
+      <button data-act="nav" data-nav="activity" data-icon="activity"><span class="grow">Activity</span></button>
+      <button data-act="nav" data-nav="compute" data-icon="compute"><span class="grow">Compute</span><span data-count="compute"></span></button>
+    </nav>
+    <div class="side-sec"><span class="label grow">Labs</span><button class="icon-btn xs" data-act="new-lab" title="New lab: create one, or import research" aria-label="New lab" data-icon="plus" data-size="14"></button></div>
+    <div id="side-labs" class="side-labs"></div>
+    <div class="grow"></div>
+    <div id="side-status" class="side-status"></div>
+    <a href="/classic" class="side-classic">Classic view</a>
   </aside>
 
-  <main id="main" class="main">
-    <div id="tabs-top" class="tabs-top">
-      <button data-view="lab">Lab</button>
-      <button data-view="chats" class="on">Sessions</button>
-      <button data-view="feed">Feed</button>
-      <button data-view="projects">Projects</button>
-      <button data-view="usage">Compute <span id="usage-badge" class="badge"></span></button>
-      <div id="strip" class="strip" aria-label="Status"></div>
+  <main class="main">
+    <header class="topbar">
+      <svg class="mark phone-only" aria-hidden="true"><use href="#spider"/></svg>
+      <div id="bar-title" class="bar-title"></div>
+      <span class="grow"></span>
+      <div id="bar-actions" class="bar-actions"></div>
+      <button class="icon-btn phone-only" data-act="palette" title="Jump to" aria-label="Jump to" data-icon="search" data-size="19"></button>
+    </header>
+    <div class="views">
+      <section id="v-labs" class="view" aria-label="Labs"></section>
+      <section id="v-sessions" class="view view-fixed" aria-label="Sessions" hidden></section>
+      <section id="v-advisor" class="view" aria-label="Advisor" hidden></section>
+      <section id="v-activity" class="view" aria-label="Activity" hidden></section>
+      <section id="v-compute" class="view" aria-label="Compute" hidden></section>
     </div>
-    <section id="view-chats" class="view chats">
-      <div id="panes" class="panes"></div>
-      <div id="home" class="home-wrap"></div>
-    </section>
-    <section id="view-lab" class="view" hidden><div id="lab"></div></section>
-    <section id="view-feed" class="view" hidden><div id="feed"></div></section>
-    <section id="view-projects" class="view" hidden><div id="projects"></div></section>
-    <section id="view-usage" class="view" hidden><div id="usage"></div></section>
   </main>
 
-  <nav id="tabs" class="tabs-bottom">
-    <button data-view="lab">Lab</button>
-    <button data-view="chats" class="on">Sessions <span id="needs-badge" class="badge"></span></button>
-    <button data-view="feed">Feed</button>
-    <button data-view="projects">Projects</button>
-    <button data-view="usage">Compute</button>
+  <nav class="tabbar" aria-label="Places">
+    <button data-act="nav" data-nav="labs" data-icon="labs" data-size="22"><span>Labs</span><span data-count="labs"></span></button>
+    <button data-act="nav" data-nav="sessions" data-icon="sessions" data-size="22"><span>Sessions</span><span data-count="sessions"></span></button>
+    <button data-act="nav" data-nav="advisor" data-icon="advisor" data-size="22"><span>Advisor</span></button>
+    <button data-act="nav" data-nav="activity" data-icon="activity" data-size="22"><span>Activity</span></button>
+    <button data-act="nav" data-nav="compute" data-icon="compute" data-size="22"><span>Compute</span><span data-count="compute"></span></button>
   </nav>
 </div>
 
 <dialog id="dlg">
-  <form method="dialog" class="dlg-head"><h2 id="dlg-title"></h2><button aria-label="Close" value="close">✕</button></form>
+  <form method="dialog" class="dlg-head"><h2 id="dlg-title"></h2><button class="icon-btn" aria-label="Close" value="close" data-icon="x" data-size="17"></button></form>
   <div id="dlg-body" class="dlg-body"></div>
 </dialog>
 <div id="pops" class="pops" aria-live="polite"></div>
 <div id="toast" role="status" aria-live="polite"></div>
-<script src="/static/app.js"></script>
-<script src="/static/lab.js"></script>
+<script src="/static/core.js"></script>
+<script src="/static/sessions.js"></script>
+<script src="/static/labs.js"></script>
+<script src="/static/advisor.js"></script>
+<script src="/static/activity.js"></script>
+<script src="/static/compute.js"></script>
+<script src="/static/manage.js"></script>
 </body>
 </html>

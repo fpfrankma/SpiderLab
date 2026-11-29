@@ -16,11 +16,14 @@ are removed from their environment, so neither can silently switch to API billin
 """
 from __future__ import annotations
 
+import copy
 import json
 import os
 import secrets
 import shutil
 import subprocess
+import threading
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -65,25 +68,66 @@ def _merge(base: dict, over: dict) -> dict:
 
 
 class Config:
+    BACKUPS_KEPT = 200  # dated copies of config.json kept in config-backups/ (oldest removed first)
+
     def __init__(self, path: Path | None = None):
         self.dir = path or home()
         self.dir.mkdir(parents=True, exist_ok=True)
         self.file = self.dir / "config.json"
+        self._lock = threading.RLock()
         self.init()
         self.reload()
 
+    def edit(self, change, why: str = "") -> dict:
+        """The one way Spider Lab changes its own config while running (lab onboarding and settings, the limits): read
+        the file as written (defaults stay out of it), apply `change(raw)` to a copy, let it raise to refuse, keep a dated
+        backup of the file as it was, write a temporary file and swap it in (os.replace), then update the config in
+        memory, all under one lock. Nothing restarts: everything reads `data` live. Returns the new raw config."""
+        with self._lock:
+            raw = json.loads(self.file.read_text(encoding="utf-8"))
+            new = copy.deepcopy(raw)
+            change(new)
+            if new == raw:
+                return raw
+            text = json.dumps(new, indent=2, ensure_ascii=False) + "\n"
+            json.loads(text)  # what's written must read back
+            bdir = self.dir / "config-backups"
+            bdir.mkdir(exist_ok=True)
+            stamp = time.strftime("%Y%m%d-%H%M%S") + f"-{int(time.time() * 1000) % 1000:03d}"
+            shutil.copy2(self.file, bdir / f"config-{stamp}.json")
+            (bdir / f"config-{stamp}.why").write_text(why or "edit", encoding="utf-8")
+            tmp = self.file.with_name("config.json.tmp")
+            tmp.write_text(text, encoding="utf-8")
+            os.replace(tmp, self.file)
+            self.data = _merge(DEFAULTS, new)
+            olds = sorted(bdir.glob("config-*.json"))
+            for f in olds[:-self.BACKUPS_KEPT]:
+                f.unlink(missing_ok=True)
+                f.with_suffix(".why").unlink(missing_ok=True)
+            return new
+
+    def raw(self) -> dict:
+        """config.json as written (without the defaults merged in)."""
+        with self._lock:
+            return json.loads(self.file.read_text(encoding="utf-8"))
+
     def init(self):
-        """First run: copy the seed configuration and projects, and start the projects' history."""
+        """First run: copy the seed configuration (no labs: they're added from the page; seed/examples/ has a configured
+        one) and any seed projects, and start the projects' history."""
         if not self.file.exists():
             shutil.copy(SEED / "config.json", self.file)
         pdir = self.dir / "projects"
         if not pdir.exists():
-            shutil.copytree(SEED / "projects", pdir)
+            if (SEED / "projects").is_dir():
+                shutil.copytree(SEED / "projects", pdir)
+            else:
+                pdir.mkdir(parents=True)
             git(pdir, "init", "-q", "-b", "main")
             commit(pdir, "Projects seeded")
 
     def reload(self):
-        self.data = _merge(DEFAULTS, json.loads(self.file.read_text(encoding="utf-8")))
+        with self._lock:
+            self.data = _merge(DEFAULTS, json.loads(self.file.read_text(encoding="utf-8")))
 
     def __getitem__(self, k):
         return self.data[k]
@@ -106,6 +150,20 @@ class Config:
         f = self.dir / "token"
         if not f.exists():
             f.write_text(secrets.token_urlsafe(24) + "\n")
+            if os.name != "nt":
+                os.chmod(f, 0o600)
+        return f.read_text().strip()
+
+    def director_secret(self) -> str:
+        """The director's browser session secret, which is not the token. Scripts, the CLI and agents authenticate with
+        the token (`<home>/token`), which agents can read. The browser logs in with the token once and then holds this
+        secret instead, so the director-only actions (publishing, the research dataset, the real machines' controls)
+        need something no agent process has. It lives in `<home>/private/`, which Codex's sandbox accounts are
+        denied (improve.ensure_private) and Claude's tool guard refuses (providers/claude.py PRIVATE_RE)."""
+        f = self.dir / "private" / "director-session"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        if not f.exists():
+            f.write_text(secrets.token_urlsafe(32) + "\n")
             if os.name != "nt":
                 os.chmod(f, 0o600)
         return f.read_text().strip()
@@ -144,3 +202,22 @@ def commit(cwd, message: str):
         ident = [] if git(cwd, "config", "user.email", check=False).stdout.strip() else \
             ["-c", "user.name=Spider Lab", "-c", "user.email=mission-control@localhost"]
         git(cwd, *ident, "commit", "-q", "-m", message)
+
+
+def commit_paths(cwd, paths: list[str], message: str) -> bool:
+    """Commit exactly these paths (files or folders, relative to cwd) and refuse if anything else ends up staged: what
+    goes public is what was named, never a leftover. Returns whether there was anything to commit."""
+    present = [p for p in paths if (Path(cwd) / p).exists()]  # a removed path's deletion is already staged (git rm)
+    if present:
+        git(cwd, "add", "-A", "--", *present)
+    staged =[x for x in git(cwd, "diff", "--cached", "--name-only").stdout.splitlines() if x.strip()]
+    roots = [p.strip("/").replace("\\", "/") for p in paths]
+    stray = [x for x in staged if not any(x == r or x.startswith(r + "/") for r in roots)]
+    if stray:
+        raise RuntimeError("refusing to commit files nobody named: " + ", ".join(stray[:10]))
+    if not staged:
+        return False
+    ident = [] if git(cwd, "config", "user.email", check=False).stdout.strip() else \
+        ["-c", "user.name=Spider Lab", "-c", "user.email=mission-control@localhost"]
+    git(cwd, *ident, "commit", "-q", "-m", message)
+    return True

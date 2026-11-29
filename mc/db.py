@@ -34,6 +34,42 @@ create index if not exists ledger_ts on ledger(ts);
 create table if not exists plan_history (ts real not null, provider text not null, data text not null);
 create table if not exists state (key text primary key, value text);
 """
+# The research layer (mc/improve.py) lives in its own file, research.db, beside mc.db: the agents read mc.db for the
+# operational state they work from, and this keeps the dataset, the experiments and their outcomes out of that file.
+RESEARCH_SCHEMA = """
+create table if not exists state (key text primary key, value text);
+create table if not exists steps (
+    id text primary key, lab text, question text, kind text, mode text, load text, by_ text, provider text, model text,
+    arms text, added real, started real, closed real, wait_s real, run_s real, attempts integer, reopens integer,
+    interruptions integer, result text, first_pass integer, tokens_in integer, tokens_out integer, usd real,
+    sessions text, verdict text, updated real, provenance text, data text);
+create index if not exists steps_closed on steps(closed);
+-- Append-only: nothing here is updated or deleted, so a randomization, a protocol version, a final analysis or a
+-- context snapshot, once written, stays as it was.
+create table if not exists assignments (
+    experiment text not null, version integer not null, step text not null, arm text not null, ts real not null,
+    lab text, question text, kind text, load text, intended_provider text, assigned_provider text, intended_model text,
+    changed integer, context text, pace text, primary key (experiment, step));
+create table if not exists protocols (
+    experiment text not null, version integer not null, ts real not null, sha256 text not null, spec text not null,
+    reason text, by_ text, primary key (experiment, version));
+create table if not exists analyses (
+    id integer primary key autoincrement, experiment text not null, version integer, ts real not null, kind text not null,
+    data_sha256 text, code text, result text not null);
+create table if not exists contexts (
+    sha256 text primary key, ts real not null, data text not null);
+create table if not exists claim_snapshots (
+    lab text not null, sha text not null, ts real not null, seq integer, claims text not null, publications text,
+    inbox_open integer, primary key (lab, sha));
+create table if not exists baselines (name text primary key, ts real not null, context text not null, note text);
+create table if not exists heldout (kind text not null, item text not null, ts real not null, reason text, primary key (kind, item));
+create table if not exists claim_evidence (
+    lab text not null, sha text not null, ts real not null, seq integer, changed text not null, primary key (lab, sha));
+"""
+STEP_FIELDS = ["id", "lab", "question", "kind", "mode", "load", "by_", "provider", "model", "arms", "added", "started", "closed",
+               "wait_s", "run_s", "attempts", "reopens", "interruptions", "result", "first_pass", "tokens_in", "tokens_out",
+               "usd", "sessions", "verdict", "updated", "provenance", "data"]
+RESEARCH_TABLES = ("assignments", "protocols", "analyses", "contexts", "claim_snapshots", "claim_evidence", "baselines", "heldout")
 
 SESSION_FIELDS = ["id", "provider", "model", "project", "title", "status", "ref", "cwd", "repo", "branch", "mode",
                   "created", "updated", "parent", "relation", "verdict", "target", "archived", "usage", "last", "watch",
@@ -53,7 +89,25 @@ class DB:
         for col, typ in ADDED.items():
             if col not in have:
                 self.conn.execute(f"alter table sessions add column {col} {typ}")
+        # Phase 1 kept its step records in mc.db; they're rebuilt in research.db from the queue's history (they hold
+        # nothing the queue doesn't), so the copy the agents could read goes.
+        self.conn.execute("drop table if exists steps")
         self.lock = threading.Lock()
+        rdir = Path(path).parent / "private"  # denied to Codex's sandboxed commands (improve.ensure_private)
+        rdir.mkdir(parents=True, exist_ok=True)
+        old, target = Path(path).with_name("research.db"), rdir / "research.db"
+        if old.exists() and not target.exists():  # its first home, beside mc.db: moved with its WAL files
+            try:
+                for suffix in ("", "-wal", "-shm"):
+                    if Path(f"{old}{suffix}").exists():
+                        Path(f"{old}{suffix}").replace(rdir / f"research.db{suffix}")
+            except OSError:  # held open elsewhere (Windows won't move it): use it where it is, and move it next start
+                target = old if old.exists() else target
+        self.rconn = sqlite3.connect(target, check_same_thread=False, isolation_level=None)
+        self.rconn.row_factory = sqlite3.Row
+        self.rconn.execute("pragma journal_mode=wal")
+        self.rconn.executescript(RESEARCH_SCHEMA)
+        self.rlock = threading.Lock()
         if not self.q("select 1 from ledger limit 1"):  # a new ledger starts from each session's use so far
             for s in self.sessions(include_archived=True):
                 u = s.get("usage") or {}
@@ -100,6 +154,51 @@ class DB:
     def x(self, sql: str, args=()) -> int:
         with self.lock:
             return self.conn.execute(sql, args).lastrowid
+
+    # the research layer (research.db; mc/improve.py)
+    def rq(self, sql: str, args=()) -> list[dict]:
+        with self.rlock:
+            return [dict(r) for r in self.rconn.execute(sql, args).fetchall()]
+
+    def upsert_step(self, rec: dict):
+        """A step record (one row per closed lab step; rewritten as the step's facts change, e.g. a later check)."""
+        vals = [json.dumps(rec.get(k)) if k in ("arms", "sessions", "data") else rec.get(k) for k in STEP_FIELDS]
+        with self.rlock:
+            self.rconn.execute(f"insert or replace into steps ({', '.join(STEP_FIELDS)}) values ({', '.join('?' * len(STEP_FIELDS))})", vals)
+
+    def steps(self) -> list[dict]:
+        out = []
+        for r in self.rq("select * from steps order by closed"):
+            r["arms"], r["sessions"] = json.loads(r["arms"] or "{}"), json.loads(r["sessions"] or "[]")
+            r["data"] = json.loads(r["data"]) if r.get("data") else {}
+            out.append(r)
+        return out
+
+    def append(self, table: str, row: dict) -> bool:
+        """Insert into one of the append-only research tables; a row already there (same key) is left as it was.
+        True when it was new."""
+        if table not in RESEARCH_TABLES:
+            raise ValueError(f"{table} isn't an append-only research table")
+        cols = list(row)
+        vals = [json.dumps(v) if isinstance(v, (dict, list)) else v for v in row.values()]
+        with self.rlock:
+            cur = self.rconn.execute(f"insert or ignore into {table} ({', '.join(cols)}) values ({', '.join('?' * len(cols))})", vals)
+            return cur.rowcount > 0
+
+    def rows(self, table: str, where: str = "", args=(), order: str = "") -> list[dict]:
+        if table not in RESEARCH_TABLES:
+            raise ValueError(f"{table} isn't a research table")
+        return self.rq(f"select * from {table}" + (f" where {where}" if where else "") + (f" order by {order}" if order else ""), args)
+
+    def rstate(self, key: str, default=None):
+        """The research layer's own state (experiments, capture start), kept in research.db."""
+        r = self.rq("select value from state where key = ?", (key,))
+        return json.loads(r[0]["value"]) if r else default
+
+    def set_rstate(self, key: str, value):
+        with self.rlock:
+            self.rconn.execute("insert into state (key, value) values (?, ?) on conflict(key) do update set value = excluded.value",
+                               (key, json.dumps(value)))
 
     # sessions
     def session(self, sid: str) -> dict | None:

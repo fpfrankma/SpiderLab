@@ -26,7 +26,10 @@ import collections
 import contextlib
 import itertools
 import json
+import os
 import shutil
+import subprocess
+import time
 
 from .. import agent_tools
 from ..config import agent_env
@@ -34,6 +37,13 @@ from ..config import agent_env
 
 class RPCError(Exception):
     pass
+
+
+class StartTimeout(RuntimeError):
+    """The app-server didn't answer in time. The core counts these for the provider (see Manager.start_trouble)."""
+
+
+SLOW_START = 300  # seconds to wait for thread/start, thread/resume and turn/start before giving up
 
 
 class AppServer:
@@ -70,7 +80,9 @@ class AppServer:
         self.proc.stdin.write((json.dumps(obj) + "\n").encode())
         await self.proc.stdin.drain()
 
-    async def request(self, method: str, params=None, timeout: float = 120):
+    async def request(self, method: str, params=None, timeout: float | None = None):
+        # starting a thread or a turn can be slow on a busy machine; giving up early leaves a thread Spider Lab lost
+        timeout = timeout or (SLOW_START if method in ("thread/start", "thread/resume", "turn/start") else 120)
         i = next(self.ids)
         fut = asyncio.get_running_loop().create_future()
         self.pending[i] = fut
@@ -80,6 +92,8 @@ class AppServer:
         await self._write(msg)
         try:
             return await asyncio.wait_for(fut, timeout)
+        except asyncio.TimeoutError:  # (its message is empty: say what happened)
+            raise StartTimeout(f"Codex didn't answer {method} within {int(timeout)} s") from None
         finally:
             self.pending.pop(i, None)
 
@@ -148,10 +162,17 @@ class CodexProvider:
         self.account: dict | None = None
         self.models: list[dict] = []
         self.error: str | None = None
+        self._exe: tuple = (0.0, None, None)  # when, the cli_path looked up, what it found
 
     # ---- availability ------------------------------------------------------------------------
     def exe(self) -> str | None:
-        return shutil.which(self.cfg.provider("codex").get("cli_path") or "codex")
+        """The codex CLI, looked up on PATH at most every 30 seconds (and again whenever cli_path changes)."""
+        path = self.cfg.provider("codex").get("cli_path") or "codex"
+        t, key, found = self._exe
+        if key != path or time.time() - t > 30:
+            found = shutil.which(path)
+            self._exe = (time.time(), path, found)
+        return found
 
     def status(self) -> dict:
         c = self.cfg.provider("codex")
@@ -195,6 +216,27 @@ class CodexProvider:
             await self.refresh_limits()
             return self.server
 
+    async def restart(self, why: str) -> list[str]:
+        """Stop the app-server and everything it started, so the next request starts a fresh one (Manager._start_failed
+        calls this when sessions keep failing to start). A session whose turn was running is cut off: it's marked
+        errored with the reason, so the work queue picks its step up again. Returns those sessions."""
+        async with self._lock:
+            srv, self.server = self.server, None
+            cut = list(self.turns)
+            self.turns.clear()
+            self.loaded.clear()
+            if srv and srv.alive:
+                if os.name == "nt":  # its helpers (one per thread) die with it, not left behind
+                    await asyncio.to_thread(subprocess.run, ["taskkill", "/T", "/F", "/PID", str(srv.proc.pid)], capture_output=True)
+                else:
+                    srv.proc.kill()
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(srv.proc.wait(), 10)
+        for sid in cut:
+            self.manager.emit(sid, "error", {"text": f"Spider Lab restarted its Codex connection ({why}): this turn was cut off"})
+            self.manager.set_status(sid, "error")
+        return cut
+
     async def refresh_limits(self):
         if not (self.server and self.server.alive):
             return
@@ -207,6 +249,9 @@ class CodexProvider:
         c = self.cfg.provider("codex")
         safe = ("read-only", "workspace-write")
         sandbox = s.get("mode") if s.get("mode") in safe else c.get("sandbox") if c.get("sandbox") in safe else "workspace-write"
+        advisor = s.get("relation") == "advisor"  # the director's advisor: read-only, with its own tools (mc/advisor.py)
+        if advisor:
+            sandbox = "read-only"
         policy = c.get("approval_policy") if c.get("approval_policy") in ("on-request", "untrusted") else "on-request"
         # Approvals stay on; Codex's own reviewer answers them unless config.json says "user".
         reviewer = c.get("approvals_reviewer") if c.get("approvals_reviewer") in ("auto_review", "user") else "auto_review"
@@ -216,7 +261,7 @@ class CodexProvider:
                 "approvalPolicy": policy, "sandbox": sandbox,  # never "never", never full access
                 "approvalsReviewer": reviewer,
                 "config": {"sandbox_workspace_write.writable_roots": [str(git_dir)]} if git_dir and git_dir.is_dir() else None,
-                "dynamicTools": agent_tools.codex_specs(),
+                "dynamicTools": agent_tools.codex_specs(advisor=advisor),
                 "developerInstructions": self.projects.context(s.get("project"), s.get("cwd"), s.get("branch"), s.get("repo"),
                                                                sid=s.get("id"), tools=True, relation=s.get("relation"))}
 
@@ -227,6 +272,9 @@ class CodexProvider:
         self.threads[tid] = s["id"]
         self.loaded.add(tid)
         self.manager.update(s["id"], ref=tid, model=r.get("model") or s.get("model"))
+        if r.get("reasoningEffort"):  # the effort this attempt ran at (the model's default unless set): research records
+            self.manager.emit(s["id"], "system", {"text": f"Reasoning effort: {r['reasoningEffort']}.",
+                                                  "reasoning_effort": r["reasoningEffort"]})
         await self._turn(s["id"], tid, prompt)
 
     async def send(self, s: dict, text: str):
@@ -328,7 +376,10 @@ class CodexProvider:
             if s.get("status") not in ("paused", "ended"):
                 m.set_status(sid, "idle")
             asyncio.create_task(self.refresh_limits())
-            await m.turn_ended(sid)
+            # Its own task, never awaited here: turn_ended may send this session's queued follow-up (turn/start), and the
+            # reply to that request is read by this very loop. Awaited inline, every Codex request waited out its
+            # timeout behind it, so no session could start (2026-11-28 23:00-23:35)
+            m._spawn(m.turn_ended(sid))
         elif method == "error" and not p.get("willRetry"):
             m.emit(sid, "error", {"text": ((p.get("error") or {}).get("message")) or "Codex reported an error"})
         elif method == "model/rerouted":
@@ -361,9 +412,10 @@ class CodexProvider:
                                                          "agent": "codex"})
                 ans = r.get("answer") or r.get("decision") or ""
                 await srv.respond(rid, {"answers": {q["id"]: {"answers": [ans]} for q in qs if not q.get("isSecret")}})
-            elif method == "item/tool/call" and sid:  # one of Spider Lab's own tools (agent_tools)
+            elif method == "item/tool/call" and sid:  # one of Spider Lab's own tools (agent_tools; the advisor's for it)
                 try:
-                    text, ok = agent_tools.run(self.manager, sid, p.get("tool", ""), p.get("arguments") or {}), True
+                    run = agent_tools.runner(self.manager, sid)
+                    text, ok = run(self.manager, sid, p.get("tool", ""), p.get("arguments") or {}), True
                 except (ValueError, KeyError, TypeError) as e:
                     text, ok = f"Error: {e}", False
                 await srv.respond(rid, {"contentItems": [{"type": "inputText", "text": text}], "success": ok})

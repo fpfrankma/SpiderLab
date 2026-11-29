@@ -24,12 +24,16 @@ different model family. "Formalized" in a registry needs both (labs.audit checks
 """
 from __future__ import annotations
 
+import collections
+import contextlib
+import gzip
 import hashlib
 import json
 import os
 import re
 import shutil
 import subprocess
+import threading
 from pathlib import Path
 
 ALLOWED_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
@@ -42,6 +46,9 @@ FORBIDDEN = [
     (re.compile(r"\bimplemented_by\b|@\[\s*extern\b|\bextern\s+\""), "implemented_by or extern (code the kernel doesn't check)"),
     (re.compile(r"set_option\s+(?:debug\.\S+|maxRecDepth\s+0|trust\b)"), "an option that weakens checking"),
 ]
+# A build that stopped for want of memory or time says nothing about the proofs (2026-11-28: Lean couldn't map Mathlib's
+# .olean files while several builds ran at once, and the same commit passed and failed by turns)
+RESOURCE_RE = re.compile(r"failed to allocate|out of memory|std::bad_alloc|Stack overflow detected|timed out after \d+ s|cannot allocate memory", re.I)
 AXIOMS_RE = re.compile(r"'([^']+)' depends on axioms: \[([^\]]*)\]")
 NO_AXIOMS_RE = re.compile(r"'([^']+)' does not depend on any axioms")
 
@@ -148,9 +155,90 @@ def entries(lean: Path) -> list[dict]:
     return [e for e in (data if isinstance(data, list) else data.get("claims") or []) if isinstance(e, dict)]
 
 
-def _run(args: list[str], cwd: Path, timeout: int) -> tuple[int, str]:
+class _Log:
+    """Where a kernel check's whole output goes as it arrives: a log file (gzip-compressed when its name ends in .gz),
+    or nowhere. A write that fails (a full disk) ends the log, never the check. `n` counts the output written."""
+
+    def __init__(self, path: Path | None, header: str):
+        self.f, self.path, self.n = None, None, 0
+        if path:
+            try:
+                lf = Path(path)
+                lf.parent.mkdir(parents=True, exist_ok=True)
+                self.f = (gzip.open(lf, "wt", encoding="utf-8", newline="\n", compresslevel=6) if lf.suffix == ".gz"
+                          else lf.open("w", encoding="utf-8"))
+                self.f.write(header)
+                self.path = lf
+            except OSError:
+                self.f = None
+
+    def write(self, text: str):
+        self.n += len(text)
+        if self.f:
+            try:
+                self.f.write(text)
+            except OSError:
+                self.close(failed=True)
+
+    def close(self, failed: bool = False):
+        if self.f:
+            try:
+                self.f.close()
+            except OSError:
+                failed = True
+            self.f = None
+        if failed:
+            self.path = None
+
+
+TAIL = 20000  # characters of a streamed command's output kept in memory
+
+
+def _kill_tree(p: subprocess.Popen):
+    with contextlib.suppress(OSError):
+        if os.name == "nt":  # lake's lean children too
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True, timeout=60)
+        else:
+            p.kill()
+
+
+def _run(args: list[str], cwd: Path, timeout: int, sink: "_Log | None" = None) -> tuple[int, str]:
+    """Run a command; its exit code and output. With a `sink`, the output streams into it line by line and only its
+    last TAIL characters come back, after any memory/time failure lines that scrolled out of the tail (2026-11-29: a
+    Q-041 build printed 1.45 GB, which, held whole, took Spider Lab's process to ~10 GB and grew the pagefile by ~30 GB)."""
     env = dict(os.environ)
     env["PATH"] = str(Path.home() / ".elan" / "bin") + os.pathsep + env.get("PATH", "")
+    if sink is not None:
+        try:
+            p = subprocess.Popen(args, cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                 encoding="utf-8", errors="replace", env=env)
+        except OSError as e:
+            return 127, str(e)
+        expired: list[bool] = []
+        timer = threading.Timer(timeout, lambda: (expired.append(True), _kill_tree(p)))
+        timer.daemon = True
+        timer.start()
+        tail: collections.deque[str] = collections.deque()
+        size, flagged = 0, []
+        try:
+            for line in p.stdout:
+                sink.write(line)
+                tail.append(line)
+                size += len(line)
+                while size > TAIL and len(tail) > 1:
+                    size -= len(tail.popleft())
+                if len(flagged) < 20 and RESOURCE_RE.search(line):
+                    flagged.append(line)
+            code = p.wait()
+        finally:
+            timer.cancel()
+            with contextlib.suppress(OSError):
+                p.stdout.close()
+        out = "".join(line for line in flagged if line not in tail) + "".join(tail)
+        if expired:
+            sink.write(f"timed out after {timeout} s\n")
+            return 124, f"timed out after {timeout} s\n{out[-2000:]}"
+        return code, out
     try:
         r = subprocess.run(args, cwd=str(cwd), capture_output=True, text=True, encoding="utf-8", errors="replace",
                            timeout=timeout, env=env)
@@ -161,12 +249,27 @@ def _run(args: list[str], cwd: Path, timeout: int) -> tuple[int, str]:
         return 127, str(e)
 
 
-def check(home: Path, wt: Path, pinned: dict[str, bytes], only: list[str] | None = None, timeout: int = 3600) -> dict:
+def _head(wt: Path) -> tuple[str | None, bool]:
+    """The worktree's commit and whether tracked files differ from it (what a kernel check actually checked)."""
+    try:
+        sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(wt), capture_output=True, text=True, timeout=30)
+        dirty = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"], cwd=str(wt), capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None, False
+    return (sha.stdout.strip() or None) if sha.returncode == 0 else None, bool(dirty.returncode == 0 and dirty.stdout.strip())
+
+
+def check(home: Path, wt: Path, pinned: dict[str, bytes], only: list[str] | None = None, timeout: int = 3600,
+          log_file: Path | None = None) -> dict:
     """Kernel-check a worktree's registered formalizations. `pinned` maps 'lean-toolchain' and 'lake-manifest.json' to
     the lab's pinned bytes. Returns {ok, entries: [{claim, part, scope, theorem, module, ok, axioms, problems}],
-    problems, log}; `ok` only when at least one entry was checked and every checked entry passed."""
+    problems, log, commit, dirty, resource, log_file}; `ok` only when at least one entry was checked and every checked
+    entry passed. `commit` is the worktree's HEAD and `dirty` whether tracked files differ from it; `resource` marks a
+    build that stopped for want of memory or time, which says nothing about the proofs; the whole build and axiom output
+    goes to `log_file` when one is given (the result keeps only its tail)."""
     lean = Path(wt) / "lean"
-    res: dict = {"ok": False, "entries": [], "problems": [], "log": ""}
+    res: dict = {"ok": False, "entries": [], "problems": [], "log": "", "resource": False, "log_file": None}
+    res["commit"], res["dirty"] = _head(Path(wt)) if (Path(wt) / ".git").exists() else (None, False)
     if not (lean / "lakefile.toml").exists() and not (lean / "lakefile.lean").exists():
         res["problems"].append("no lean/ Lake project in this worktree")
         return res
@@ -200,19 +303,32 @@ def check(home: Path, wt: Path, pinned: dict[str, bytes], only: list[str] | None
         res["entries"].append(e)
     mods = sorted({e["module"] for e in res["entries"] if not e["problems"]})
     if mods:
+        log = _Log(log_file, f"commit {res['commit']}{' (with uncommitted changes)' if res['dirty'] else ''}\n")
         shutil.rmtree(lean / ".lake" / "build", ignore_errors=True)  # a clean build of the project's own files
-        code, out = _run([lake(), "build", *("+" + m for m in mods)], lean, timeout)  # "+M": the module M
+        code, out = _run([lake(), "build", *("+" + m for m in mods)], lean, timeout, sink=log)  # "+M": the module M
+        if not log.n:  # a runner that returned its output instead of streaming it
+            log.write(out)
         res["log"] = out[-6000:]
         if code != 0:
+            res["resource"] = bool(RESOURCE_RE.search(out))
+            why = (f"the build stopped for want of memory or time (exit {code}), not because of a proof; see the log" if res["resource"]
+                   else f"the build failed (exit {code}); see the log")
             for e in res["entries"]:
                 if e["module"] in mods:
-                    e["problems"].append(f"the build failed (exit {code}); see the log")
+                    e["problems"].append(why)
         else:
             probe = lean / ".lake" / "mc-axioms.lean"
             probe.write_text("".join(f"import {m}\n" for m in mods)
                              + "".join(f"#print axioms {e['theorem']}\n" for e in res["entries"] if e["module"] in mods), encoding="utf-8")
             code, out = _run([lake(), "env", "lean", str(probe.relative_to(lean))], lean, timeout)
             res["log"] += "\n--- axioms ---\n" + out[-4000:]
+            log.write("\n--- axioms ---\n" + out)
+            if code != 0 and RESOURCE_RE.search(out):
+                res["resource"] = True
+            elif code != 0:  # Lean reported an error: the axioms it did print don't make the check pass
+                for e in res["entries"]:
+                    if e["module"] in mods:
+                        e["problems"].append(f"the axiom check exited {code}: see the log")
             found = {m.group(1): [a.strip() for a in m.group(2).split(",") if a.strip()] for m in AXIOMS_RE.finditer(out)}
             found.update({m.group(1): [] for m in NO_AXIOMS_RE.finditer(out)})
             for e in res["entries"]:
@@ -226,6 +342,11 @@ def check(home: Path, wt: Path, pinned: dict[str, bytes], only: list[str] | None
                 extra = [a for a in ax if a not in ALLOWED_AXIOMS]
                 if extra:
                     e["problems"].append("uses axioms beyond propext, Classical.choice and Quot.sound: " + ", ".join(extra))
+        # 2026-11-29: the log streams in as the build runs, gzip-compressed for a ".gz" name (a Q-041 build's 1.45 GB of
+        # near-identical axiom lines, ~40 builds a day, is 11 MB compressed)
+        log.close()
+        if log.path and log.n:
+            res["log_file"] = str(log.path)
     for e in res["entries"]:
         e["ok"] = not e["problems"]
     res["ok"] = bool(res["entries"]) and all(e["ok"] for e in res["entries"])
@@ -233,10 +354,39 @@ def check(home: Path, wt: Path, pinned: dict[str, bytes], only: list[str] | None
 
 
 def summary(res: dict) -> str:
-    """The kernel check in a few lines, for the steward and the report."""
-    lines = [f"Kernel check: {'passed' if res['ok'] else 'FAILED'}."] + [f"- {p}" for p in res["problems"]]
+    """The kernel check in a few lines, for the steward and the report: which commit, the verdict, each entry that
+    didn't pass, and the passing ones counted per claim when there are many (a manifest of hundreds of parts was hundreds
+    of lines in every hand-back). A build that ran out of memory or time is said to be that, not a proof failure."""
+    head = ("Kernel check: passed." if res["ok"] else
+            "Kernel check: NOT COMPLETED (the build ran out of memory or time; this says nothing about the proofs)." if res.get("resource")
+            else "Kernel check: FAILED.")
+    lines = [head]
+    if res.get("commit"):
+        lines.append(f"- Checked commit {res['commit'][:12]}"
+                     + (" with UNCOMMITTED changes in tracked files: the verdict covers the working tree, not the commit" if res.get("dirty") else "") + ".")
+    lines += [f"- {p}" for p in res["problems"]]
+    passed: dict[str, list] = {}
+    failed: dict[str, list] = {}
     for e in res["entries"]:
-        what = f"{e.get('claim') or '?'}{' (part: ' + str(e.get('part')) + ')' if e.get('scope') == 'part' else ''}"
-        lines.append(f"- {what}: `{e.get('theorem')}` in {e.get('module')}: "
-                     + ("kernel-checked, axioms " + (", ".join(e["axioms"]) or "none") if e["ok"] else "; ".join(e["problems"])))
+        (passed.setdefault(str(e.get("claim") or "?"), []) if e["ok"] else failed.setdefault("; ".join(e["problems"]), [])).append(e)
+    for why, es in failed.items():  # a failed build fails every entry alike: one line for them, not hundreds
+        if len(es) <= 5:
+            for e in es:
+                what = f"{e.get('claim') or '?'}{' (part: ' + str(e.get('part')) + ')' if e.get('scope') == 'part' else ''}"
+                lines.append(f"- {what}: `{e.get('theorem')}` in {e.get('module')}: {why}")
+        else:
+            claims = sorted({str(e.get("claim") or "?") for e in es})
+            lines.append(f"- {len(es)} entries ({', '.join(claims)}), in {len({e.get('module') for e in es})} modules: {why}")
+    for claim, es in passed.items():
+        if len(es) <= 5:
+            for e in es:
+                what = f"{claim}{' (part: ' + str(e.get('part')) + ')' if e.get('scope') == 'part' else ''}"
+                lines.append(f"- {what}: `{e.get('theorem')}` in {e.get('module')}: kernel-checked, axioms " + (", ".join(e["axioms"]) or "none"))
+        else:
+            whole = sum(1 for e in es if e.get("scope") != "part")
+            axioms = sorted({a for e in es for a in (e.get("axioms") or [])})
+            lines.append(f"- {claim}: {len(es)} entries kernel-checked ({whole} stating the whole claim, {len(es) - whole} stating a part), "
+                         f"axioms only {', '.join(axioms) or 'none'}.")
+    if res.get("log_file"):
+        lines.append(f"- Full build log: {res['log_file']}")
     return "\n".join(lines)

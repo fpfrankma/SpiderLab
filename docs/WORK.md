@@ -35,8 +35,9 @@ the negative result. Blocked can name an inbox item: the step reopens by itself 
 
 What a waiting step waits on is computed each time (`item_block` → `step_waits`, then `launch_block`), never stored:
 the steps it comes after (`after`), the director's open inbox item (`decision`), its direction's weekly budget, then
-resources: autopilot on, the lab's daily launches and concurrency, the plan above 80%, the day's Fable run, a plan
-ahead of its even weekly line (token steps only), a plan that doesn't report weekly use (`pace.unknown_daily`
+resources: autopilot on, the lab's daily launches and concurrency, the plan at its hard stop (`pace.hard_stop`,
+default 80% of any window), the day's Fable run, a plan more than `pace.ahead_allowed` points (default 2) ahead of
+its even weekly line (token steps only), a plan that doesn't report weekly use (`pace.unknown_daily`
 launches a day, shared by every lab), free CPU cores (cpu and both steps), free disk (20 GB).
 
 ## Loads
@@ -64,6 +65,11 @@ Persisted state is authoritative. On start, `recover` marks steps whose session 
 job) interrupted; the next pass resumes them in the same session with "check your worktree, commits and detached jobs
 before redoing anything". Nothing is started a second time, and detached jobs (searches, builds) are never relaunched
 by Spider Lab.
+
+A deploy drains before it restarts: while `<home>/DRAIN` exists (written by the deploy, removed at the restart,
+ignored after three hours), nothing new starts. No queued steps, wake-ups, nudges or hand-offs: Spider Lab's own
+messages are queued and sent after the restart. The director's messages still go through. The turns in flight finish,
+and the restart comes once none is left.
 
 ## Handoff package
 

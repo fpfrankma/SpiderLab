@@ -46,6 +46,12 @@ SPECS += [
          "question": {"type": "string", "description": "The question id, e.g. Q-012"},
          "assignment": {"type": "string", "description": "The concrete task and what counts as done"},
          "provider": {"type": "string", "description": "codex or claude (default codex)"},
+         "model": {"type": "string", "description": "A specific model, when the step needs one: e.g. gpt-6.2-astra (Astra) for a "
+                                                    "proof consult. The model picks its provider. Your brief lists the models on offer; "
+                                                    "omit it for the provider's default"},
+         "difficulty": {"type": "string", "description": "your estimate before it starts: routine, standard or hard (optional)"},
+         "pin": {"type": "boolean", "description": "true when this step's plan matters (an independent check written as a "
+                                                   "task, continuity with a session's own work): no experiment changes it"},
          "load": {"type": "string", "description": "what it mostly uses: tokens (default), cpu (a search or computation this PC runs once set up), or both"},
          "why": {"type": "string", "description": "The milestone or open obligation of the direction this step advances"},
          "done_when": {"type": "string", "description": "What counts as done: the acceptance criteria"},
@@ -59,6 +65,10 @@ SPECS += [
          "question": {"type": "string", "description": "The question id"},
          "mode": {"type": "string", "description": "derivation, audit, reproduction, formalization or statement"},
          "focus": {"type": "string", "description": "What to check, e.g. a claim or a family of results"},
+         "difficulty": {"type": "string", "description": "your estimate before it starts: routine, standard or hard (optional)"},
+         "model": {"type": "string", "description": "A specific model for the checker, if the check needs one (e.g. "
+                                                    "claude-fable-5-1); omit it for the configured checker. A statement audit "
+                                                    "must stay on the other family from the formalizer"},
          "load": {"type": "string", "description": "tokens (default), cpu or both"},
          "why": {"type": "string", "description": "The milestone or open obligation of the direction this step advances"},
          "done_when": {"type": "string", "description": "What counts as done: the acceptance criteria"},
@@ -99,9 +109,12 @@ def run(manager, sid: str, name: str, args: dict) -> str:
         r = manager.queue_from_steward(sid, manager.labs, kind, str(a.get("question") or ""), str(a.get("assignment") or a.get("focus") or ""),
                                        str(a.get("mode") or "audit"), a.get("provider"), str(a.get("load") or "tokens"),
                                        after=a.get("after"), decision=str(a.get("decision") or ""), why=str(a.get("why") or ""),
-                                       done_when=str(a.get("done_when") or ""))
+                                       done_when=str(a.get("done_when") or ""), model=a.get("model") or None,
+                                       pin=bool(a.get("pin")), difficulty=a.get("difficulty") or None)
         it = r["queued"]
-        return (f"Queued as step {it['id']}" + (f", number {r['position']} in line" if r.get("position") else f" (already {it['status']})")
+        return (f"Queued as step {it['id']}" + (f" on {it['model']}" if it.get("model") else "")
+                + "".join(f" ({n})" for n in r.get("notes") or [])
+                + (f", number {r['position']} in line" if r.get("position") else f" (already {it['status']})")
                 + ": Spider Lab starts it in the director's order when the limits allow, and tells you when it hands back.")
     elif name == "resolve_step":
         it = manager.resolve_from_steward(sid, str(a.get("step") or ""), str(a.get("outcome") or ""), str(a.get("evidence") or ""),
@@ -117,20 +130,32 @@ def run(manager, sid: str, name: str, args: dict) -> str:
             "costs nothing and survives restarts.")
 
 
-def claude_server(manager, sid: str):
-    """The tools as an in-process MCP server for a Claude Agent SDK session."""
+def runner(manager, sid: str):
+    """What runs a session's tool calls: the advisor's own read-only tools for the director's advisor, else these."""
+    from . import advisor as adv
+    return adv.run if ((manager.db.session(sid) or {}).get("relation") == "advisor") else run
+
+
+def claude_server(manager, sid: str, advisor: bool = False):
+    """The tools as an in-process MCP server for a Claude Agent SDK session. The director's advisor gets its own
+    read-only tools (mc/advisor.py) instead of the wake-up and queue tools."""
     from claude_agent_sdk import create_sdk_mcp_server, tool
+    from . import advisor as adv
+    specs, runner = (adv.SPECS, adv.run) if advisor else (SPECS, run)
 
     def make(spec):
         @tool(spec["name"], spec["description"], spec["schema"])
         async def handler(args):
             try:
-                return {"content": [{"type": "text", "text": run(manager, sid, spec["name"], args)}]}
+                return {"content": [{"type": "text", "text": runner(manager, sid, spec["name"], args)}]}
             except (ValueError, KeyError, TypeError) as e:
                 return {"content": [{"type": "text", "text": f"Error: {e}"}], "is_error": True}
         return handler
-    return create_sdk_mcp_server(name="mission_control", version="1.0.0", tools=[make(s) for s in SPECS])
+    return create_sdk_mcp_server(name="mission_control", version="1.0.0", tools=[make(s) for s in specs])
 
 
-def codex_specs() -> list[dict]:
-    return [{"type": "function", "name": t["name"], "description": t["description"], "inputSchema": t["schema"]} for t in SPECS]
+def codex_specs(advisor: bool = False) -> list[dict]:
+    """The tools as Codex dynamic tools: these, or the advisor's own for the director's advisor (mc/advisor.py)."""
+    from . import advisor as adv
+    return [{"type": "function", "name": t["name"], "description": t["description"], "inputSchema": t["schema"]}
+            for t in (adv.SPECS if advisor else SPECS)]

@@ -6,6 +6,8 @@ import asyncio
 import shutil
 import subprocess
 import sys
+import time
+from pathlib import Path
 from types import SimpleNamespace
 
 from .config import BILLING_ENV, Config, scrub_process_env
@@ -33,13 +35,36 @@ def build(cfg: Config | None = None, claude_factory=None, claude_sessions=None) 
     labs = Labs(cfg, projects)
     mgr.labs = labs  # the stewards' launch tools need the registry
     mgr.compute = compute = Compute(cfg, db)  # CPU-heavy steps start only when cores are free
+    from .notify import Notifier
+    mgr.notifier = notifier = Notifier(cfg, db)  # pushes to the director's phone: decisions, discoveries, issues
     return SimpleNamespace(cfg=cfg, db=db, projects=projects, monitor=monitor, hub=hub, manager=mgr, labs=labs,
-                           compute=compute)
+                           compute=compute, notifier=notifier)
+
+
+def watchdog_note(ctx) -> str | None:
+    """The external health monitor (C:\\Users\\user\\Tools\\mc-watchdog.ps1) restarted Spider Lab: tell the director's phone
+    once it's back up (while it was down, nothing could), then clear the note. Returns the text pushed, if any."""
+    import json
+    f = ctx.cfg.dir / "watchdog-restart.json"
+    if not f.exists():
+        return None
+    try:
+        d = json.loads(f.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        d = {}
+    text = (("Spider Lab started after the PC was restarted" if d.get("at_logon") else
+             f"Spider Lab stopped answering (from {str(d.get('down_since') or '?')[11:16]}) and the health monitor restarted it")
+            + f" at {str(d.get('restarted') or '?')[11:16]}")
+    try:
+        ctx.notifier.add("issue", text, "/#view=usage", key=f"watchdog:{d.get('restarted')}")
+    finally:
+        f.unlink(missing_ok=True)
+    return text
 
 
 async def background(ctx):
     """Slow refreshes, all read-only toward everything Spider Lab doesn't own."""
-    from . import scorecard
+    from . import improve, scorecard
     async def every(seconds, fn, name):
         while True:
             try:
@@ -55,8 +80,30 @@ async def background(ctx):
                 await codex.ensure()
             except Exception as e:  # noqa: BLE001 - shown on the dashboard as the provider's status
                 print(f"[codex] {e}", file=sys.stderr)
+    async def claude_week():
+        """Between the sessions' own reports, read the Claude plan's weekly use with `/usage` (no model call), at most
+        every pace.claude_poll_minutes (default 30; 0 turns it off)."""
+        mins = int((ctx.cfg.get("pace") or {}).get("claude_poll_minutes", 30) or 0)
+        claude = ctx.manager.providers["claude"]
+        if not mins or not ctx.cfg.provider("claude").get("enabled", True) or claude.usage_off:
+            return
+        if time.time() - ctx.monitor.claude_week_read() < mins * 60:
+            return
+        week = await claude.plan_usage()
+        if week is not None:
+            ctx.monitor.claude_week(week)
+        elif claude.usage_off:
+            print(f"[claude-usage] off: {claude.usage_off}", file=sys.stderr)
     farm = ctx.cfg["farm"]
-    tasks = [asyncio.create_task(codex_hello()),asyncio.create_task(every(60 * max(5, int(ctx.cfg.get("repo_fetch_minutes", 15))),
+    watchdog_note(ctx)
+    resumed = ctx.manager.resume_kernel_checks()  # checks the last restart cut off
+    if resumed:
+        print(f"Running again the kernel checks a restart cut off: {', '.join(resumed)}")
+    tasks = [asyncio.create_task(codex_hello()),
+             asyncio.create_task(every(300, claude_week, "claude-usage")),
+             asyncio.create_task(every(60, lambda: asyncio.to_thread(ctx.notifier.tick, ctx.labs, ctx.manager), "notify")),
+             asyncio.create_task(every(300, lambda: asyncio.to_thread(improve.tick, ctx.manager), "research records")),
+             asyncio.create_task(every(60 * max(5, int(ctx.cfg.get("repo_fetch_minutes", 15))),
                                        lambda: asyncio.to_thread(ctx.projects.repo_activity, ctx.db, True), "repos")),
              asyncio.create_task(every(600, ctx.manager.providers["codex"].refresh_limits, "codex-limits")),
              asyncio.create_task(every(30, ctx.manager.check_wakes, "wake")),
@@ -71,13 +118,16 @@ async def background(ctx):
     return tasks
 
 
-def serve(host: str | None, port: int | None):
+def serve(host: str | None, port: int | None, claude_factory=None):
+    """Run the server (`claude_factory`: a stand-in for the Claude SDK client, for tools/simlab.py; None is the SDK)."""
     from aiohttp import web
     from .web import make_app
     removed = scrub_process_env()
-    ctx = build()
+    ctx = build(claude_factory=claude_factory)
     ctx.manager.recover()
     cfg = ctx.cfg
+    from . import improve
+    improve.ensure_private(cfg.dir)  # the research data stays out of any git repository around it
     host = host or cfg["server"]["host"]
     port = port or int(cfg["server"]["port"])
 
@@ -106,28 +156,53 @@ def serve(host: str | None, port: int | None):
 
 
 def doctor():
+    """This installation at a glance: where its data is, the packages, each provider's login, and what that means. A
+    Claude and a Codex (ChatGPT) subscription are both recommended (independent cross-checks across model families, the
+    load spread over two plans); either one is enough."""
+    import importlib.metadata as md
+    import os
     cfg = Config()
     print(f"data          {cfg.dir}")
-    set_vars = [k for k in BILLING_ENV if k in __import__("os").environ]
+    print(f"python        {sys.version.split()[0]} ({sys.executable})")
+    for pkg, why in (("aiohttp", "the server"), ("psutil", "this machine's load and core reservation (optional)")):
+        try:
+            print(f"{pkg:<14}{md.version(pkg)}")
+        except md.PackageNotFoundError:
+            print(f"{pkg:<14}NOT INSTALLED ({why}): pip install -r requirements.txt")
+    set_vars = [k for k in BILLING_ENV if k in os.environ]
     print("billing vars  " + (f"SET: {', '.join(set_vars)} (Spider Lab removes them for agents)" if set_vars else "none set"))
+    on = []
+    c = cfg.provider("claude")
     try:
         import claude_agent_sdk
         print(f"claude sdk    claude-agent-sdk {claude_agent_sdk.__version__}")
+        if c.get("enabled", True):
+            on.append("Claude")
     except ImportError:
         print("claude sdk    NOT INSTALLED: pip install -r requirements.txt")
-    claude = cfg.provider("claude").get("cli_path") or shutil.which("claude")
+    if not c.get("enabled", True):
+        print("claude        turned off in config.json (providers.claude.enabled)")
+    claude = c.get("cli_path") or shutil.which("claude")
     if claude:
         r = subprocess.run([claude, "auth", "status", "--text"], capture_output=True, text=True, timeout=30)
         print("claude login  " + (r.stdout.strip().replace("\n", "\n              ") or r.stderr.strip()))
     else:
         print("claude login  no `claude` on PATH (the SDK's bundled CLI is used; log in once with it)")
-    codex = shutil.which(cfg.provider("codex").get("cli_path") or "codex")
-    if codex:
+    x = cfg.provider("codex")
+    codex = shutil.which(x.get("cli_path") or "codex")
+    if not x.get("enabled", True):
+        print("codex         turned off in config.json (providers.codex.enabled)")
+    elif codex:
         r = subprocess.run([codex, "login", "status"], capture_output=True, text=True, timeout=30)
         print("codex login   " + ((r.stdout or r.stderr).strip() or "unknown"))
+        on.append("Codex")
     else:
         print("codex         not installed (npm install -g @openai/codex, then `codex login`)")
-    print(f"projects      {', '.join(cfg.projects) or 'none'}")
+    print("providers     both recommended (independent cross-checks across model families, the load spread over two plans);"
+          "\n              either one works. Set up here: " + (" and ".join(on) if on else "none yet")
+          + (".\n              With one, every step runs on it and the independent checks are same-family audits, marked as"
+             " such." if len(on) == 1 else "." if on else ": log in to Claude Code or Codex first."))
+    print(f"projects      {', '.join(cfg.projects) or 'none yet: add a lab from the page (New lab)'}")
     print(f"token         `python -m mc token`")
 
 
@@ -175,6 +250,7 @@ def main(argv=None):
     s.add_argument("--host")
     s.add_argument("--port", type=int)
     sub.add_parser("token", help="print the dashboard token")
+    sub.add_parser("login-code", help="print the director's login code: log the browser in with it for the director's own actions")
     sub.add_parser("doctor", help="check logins, SDK and settings on this machine")
     st = sub.add_parser("steward", help="start a lab's steward on the running server")
     st.add_argument("lab", help="project id, e.g. math")
@@ -195,6 +271,24 @@ def main(argv=None):
     la.add_argument("mode", nargs="?", default="audit",
                     help="for a check: derivation, audit, reproduction, formalization or statement; for resolve: done, failed, blocked, superseded or reopen")
     la.add_argument("--provider", default=None)
+    la.add_argument("--model", default=None, help="a specific model, e.g. gpt-6.2-astra (it picks its provider)")
+    la.add_argument("--pin", action="store_true", help="the step's plan matters: no experiment changes it")
+    la.add_argument("--difficulty", default=None, choices=["routine", "standard", "hard"], help="your estimate before it starts")
+    ds = sub.add_parser("dataset", help="export the private research dataset (mc/improve.py; docs/EXPERIMENTS.md)")
+    ds.add_argument("--out", default="", help="a folder to write (default: <home>/exports/<date-time>); never a tracked git folder")
+    ds.add_argument("--with-events", action="store_true", help="include the step sessions' transcripts (events), not just references")
+    bl = sub.add_parser("baseline", help="freeze the current policy context under a name (for later comparisons; runs nothing)")
+    bl.add_argument("name")
+    bl.add_argument("--note", default="")
+    ex = sub.add_parser("experiment", help="register, amend or read an experiment (mc/improve.py; docs/EXPERIMENTS.md)")
+    ex.add_argument("action", choices=["register", "amend", "show"])
+    ex.add_argument("--spec", default="", help="register: a JSON spec file; amend: a JSON file of the changed keys")
+    ex.add_argument("--id", default="", help="amend/show: the experiment id")
+    ex.add_argument("--reason", default="", help="amend: why (required)")
+    ho = sub.add_parser("heldout", help="keep a step, claim or question out of future policy tuning (runs nothing)")
+    ho.add_argument("kind", choices=["step", "claim", "question"])
+    ho.add_argument("item")
+    ho.add_argument("--reason", required=True)
     la.add_argument("--brief", default="", help="the task, or what the check should focus on")
     la.add_argument("--focus", default="")
     la.add_argument("--load", default="tokens", choices=["tokens", "cpu", "both"],
@@ -217,6 +311,8 @@ def main(argv=None):
         serve(a.host, a.port)
     elif a.cmd == "token":
         print(Config().token())
+    elif a.cmd == "login-code":  # private: the director runs this on the PC; agents can't read it
+        print(Config().director_secret())
     elif a.cmd == "doctor":
         doctor()
     elif a.cmd == "launch" and a.kind == "resolve":
@@ -228,10 +324,50 @@ def main(argv=None):
         r = local_api(f"/api/sessions/{a.session}/launch", {"kind": a.kind, "question": a.question, "mode": a.mode,
                                                             "provider": a.provider, "text": a.brief or a.focus, "load": a.load,
                                                             "why": a.why, "done_when": a.done_when, "after": a.after,
-                                                            "decision": a.decision})
+                                                            "decision": a.decision, "model": a.model, "pin": a.pin, "difficulty": a.difficulty})
         it = r.get("queued") or {}
-        print(r.get("error") or f"queued as step {it.get('id')}" + (f", number {r['position']} in line" if r.get("position") else "")
+        print(r.get("error") or f"queued as step {it.get('id')}" + (f" on {it['model']}" if it.get("model") else "")
+              + "".join(f" ({n})" for n in r.get("notes") or [])
+              + (f", number {r['position']} in line" if r.get("position") else "")
               + ": Spider Lab starts it in the director's order when the limits allow, and tells you when it hands back")
+    elif a.cmd == "experiment":  # the operator's console: the server reads experiments from the database on every queueing
+        import json
+        from . import improve
+        from .db import DB
+        db = DB(Config().dir / "mc.db")
+        try:
+            if a.action == "register":
+                e = improve.create(db, json.loads(Path(a.spec).read_text(encoding="utf-8")), by="operator")
+                print(f"{e['id']} registered (version 1, SHA-256 {e['sha256']}); power: {json.dumps(e.get('power'))}")
+            elif a.action == "amend":
+                e = improve.amend(db, a.id, json.loads(Path(a.spec).read_text(encoding="utf-8")), a.reason, by="operator")
+                print(f"{e['id']} is now version {e['version']} (SHA-256 {e['sha256']})")
+            else:
+                e = next((x for x in improve.experiments(db) if x["id"] == a.id), None)
+                if not e:
+                    sys.exit(f"no experiment {a.id}")
+                r = improve.analyze(e, db, store=False)
+                print(json.dumps({k: r[k] for k in ("phase", "reading", "population", "warnings", "intact")}, indent=2, default=str))
+        except ValueError as err:
+            sys.exit(f"refused: {err}")
+    elif a.cmd in ("dataset", "baseline", "heldout"):  # straight from the database: the server keeps the records current
+        from . import improve
+        from .db import DB
+        cfg = Config()
+        db = DB(cfg.dir / "mc.db")
+        improve.ensure_private(cfg.dir)
+        try:
+            if a.cmd == "dataset":
+                out = Path(a.out) if a.out else cfg.dir / "exports" / time.strftime("%Y-%m-%d-%H%M")
+                m = improve.export_bundle(db, out, with_events=a.with_events)
+                print(f"exported to {out}: " + ", ".join(f"{k} {v['rows']}" for k, v in m["files"].items()))
+            elif a.cmd == "baseline":
+                r = improve.freeze_baseline(SimpleNamespace(cfg=cfg, db=db), a.name, a.note)
+                print(f"baseline {r['name']} frozen: context {r['sha256'][:12]}")
+            else:
+                print("held out" if improve.hold_out(db, a.kind, a.item, a.reason) else "already held out")
+        except ValueError as e:
+            sys.exit(f"refused: {e}")
     elif a.cmd == "wake":
         if a.list:
             s = local_api(f"/api/sessions/{a.session}")["session"]

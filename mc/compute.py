@@ -1,15 +1,21 @@
-"""The compute desk: what runs on the farm's machines and on this PC, and the director's controls for this PC.
+"""The compute desk: what runs on the farm's machines and on this machine, and the director's controls for this machine.
 
-Controls: start or stop this PC's farm worker (TCG), start or stop the math lab's local jobs, and reserve cores for
-math, which keeps the farm worker's processes off them so both labs always get CPU. Nothing changes on its own: the
-farm's coordinator, queue and remote workers are only read, and every control is the director's click in the browser.
-Configured under `compute` in the config: `worker_match`, `worker_start`, `worker_stop`, and `math_jobs` (each with
-`name`, `lab`, `match`, `dir`, `logs`, `start`, `resumable`).
+Controls: start or stop this machine's farm worker, start or stop the labs' local jobs, and reserve cores for the local
+jobs, which keeps the farm worker's processes off them so both always get CPU. Nothing changes on its own: the farm's
+coordinator, queue and remote workers are only read, and every control is the director's click in the browser. All of
+it is optional: with nothing configured the desk shows this machine's load and nothing else.
+Configured under `compute` in the config: `worker_match`, `worker_start`, `worker_stop`, `worker_lab`, and `jobs` (each
+with `name`, `lab`, `match`, `dir`, `logs`, `start`, `resumable`, `cap_cpu_hours`; `math_jobs` is the older name, its jobs
+the math lab's unless they name a lab). Launch and stop scripts: on Windows a launcher opens as from Explorer and a
+.ps1 runs in PowerShell, as before; elsewhere an executable runs as it is, anything else with sh (a .ps1 with pwsh).
 """
 from __future__ import annotations
 
+import os
 import re
+import shutil
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -26,6 +32,7 @@ class Compute:
         self._cpu: tuple = (0.0, 0.0, [])  # when, total %, per-core %
         self._status: tuple = (0.0, None)  # when, the last full reading
         self._lock = threading.Lock()
+        self._reading = threading.Lock()  # status_cached: one full reading at a time
         # psutil.cpu_percent keeps its baseline per thread, and requests are served from a pool of threads, so a thread's
         # first reading came back 0%. The percentages are computed here from CPU times instead, against one baseline.
         self._times = (psutil.cpu_times(), psutil.cpu_times(percpu=True)) if psutil else None
@@ -57,7 +64,13 @@ class Compute:
         return self.cfg.get("compute") or {}
 
     def reserve(self) -> int:
-        return int(self.db.get_state("math_reserve", 0) or 0)
+        return int(self.db.get_state("math_reserve", 0) or 0)  # (the state's old name: cores kept for the local jobs)
+
+    def jobs(self) -> list[dict]:
+        """The labs' local jobs, each with its lab (`math_jobs`, the older name, belonged to the math lab)."""
+        c = self.conf
+        legacy = not c.get("jobs")
+        return [{**j, "lab": j.get("lab") or ("math" if legacy else None)} for j in (c.get("jobs") or c.get("math_jobs") or [])]
 
     def _procs(self, needle: str) -> list:
         """Processes whose command line contains `needle` (the root of each job or worker)."""
@@ -106,6 +119,31 @@ class Compute:
         self._status = (time.time(), out)
         return out
 
+    def status_cached(self, fresh: float = 3.0, stale: float = 15.0) -> dict:
+        """For the Compute page's poll (every few seconds): a reading under `fresh` seconds old as it is; one under `stale`
+        seconds old at once, while a single background reading replaces it; otherwise a new reading, shared by callers
+        that ask meanwhile. A full reading takes about a second (status), so the poll no longer waits on it."""
+        t, out = self._status
+        age = time.time() - t
+        if out is not None and age < fresh:
+            return out
+        if out is not None and age < stale:
+            if self._reading.acquire(blocking=False):
+                def refresh():
+                    try:
+                        self._status = (time.time(), self._read())
+                    finally:
+                        self._reading.release()
+                threading.Thread(target=refresh, daemon=True, name="compute-reading").start()
+            return out
+        with self._reading:  # one reading at a time; whoever waited reuses it
+            t, out = self._status
+            if out is not None and time.time() - t < fresh:
+                return out
+            out = self._read()
+            self._status = (time.time(), out)
+            return out
+
     def _read(self) -> dict:
         c, out = self.conf, {"available": bool(psutil), "reserve": self.reserve()}
         if not psutil:
@@ -116,7 +154,7 @@ class Compute:
         out["worker"] = {"running": bool(roots), "procs": len(self._tree(roots)), "configured": bool(c.get("worker_start")),
                          "lab": c.get("worker_lab")}  # the lab this PC's farm worker serves (config `compute.worker_lab`)
         jobs = []
-        for j in c.get("math_jobs") or []:
+        for j in self.jobs():
             d, ps = Path(j.get("dir", "")), self._procs(j.get("match", ""))
             last, cpu = [], []
             for name in j.get("logs") or []:
@@ -127,7 +165,7 @@ class Compute:
                     m = re.search(r"cpu_h=([\d.]+)", lines[-1])
                     if m:
                         cpu.append(float(m.group(1)))
-            jobs.append({"name": j.get("name"), "lab": j.get("lab", "math"), "running": bool(ps), "stopping": (d / "STOP").exists(),
+            jobs.append({"name": j.get("name"), "lab": j.get("lab"), "running": bool(ps), "stopping": (d / "STOP").exists(),
                          "last": last, "can_start": bool(j.get("start")), "resumable": bool(j.get("resumable", False)),
                          "cpu_h": max(cpu) if cpu else None, "cap_cpu_hours": j.get("cap_cpu_hours"), "workers": len(cpu)})
         out["jobs"] = jobs
@@ -144,13 +182,13 @@ class Compute:
                 raise ValueError("no farm-worker launcher configured (compute.worker_start)")
             if self._procs(c.get("worker_match", "")):
                 raise ValueError("the farm worker is already running")
-            subprocess.Popen(["explorer.exe", c["worker_start"]])
+            _launch(c["worker_start"])
         elif action == "worker_stop":
             if not c.get("worker_stop"):
                 raise ValueError("no farm-worker stop script configured (compute.worker_stop)")
-            subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", c["worker_stop"]], capture_output=True, timeout=120)
+            _run_script(c["worker_stop"])
         elif action in ("job_start", "job_stop"):
-            j = next((x for x in c.get("math_jobs") or [] if x.get("name") == name), None)
+            j = next((x for x in self.jobs() if x.get("name") == name), None)
             if not j:
                 raise ValueError(f"no job `{name}` in the compute config")
             d = Path(j["dir"])
@@ -162,8 +200,35 @@ class Compute:
                 if self._procs(j.get("match", "")):
                     raise ValueError(f"`{name}` is already running")
                 (d / "STOP").unlink(missing_ok=True)
-                subprocess.Popen(["explorer.exe", j["start"]])
+                _launch(j["start"], d)
         else:
             raise ValueError(f"unknown action `{action}`")
         time.sleep(1.5)
         return self.status()
+
+
+def _command(path: str) -> list[str]:
+    """How a script runs here: a .ps1 in PowerShell (pwsh off Windows), a .cmd or .bat with cmd on Windows, an executable
+    as it is, anything else with sh."""
+    p = str(path)
+    if p.lower().endswith(".ps1"):
+        shell = "powershell" if sys.platform == "win32" else (shutil.which("pwsh") or "pwsh")
+        return [shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", p]
+    if sys.platform == "win32":
+        return ["cmd", "/c", p] if p.lower().endswith((".cmd", ".bat")) else [p]
+    return [p] if os.access(p, os.X_OK) else ["sh", p]
+
+
+def _launch(path: str, cwd: Path | None = None) -> None:
+    """Start a long-running launcher detached from Spider Lab, so stopping or restarting Spider Lab leaves it running. On
+    Windows it opens as from Explorer (as before: its own console, its own process tree)."""
+    if sys.platform == "win32":
+        subprocess.Popen(["explorer.exe", str(path)])
+        return
+    subprocess.Popen(_command(path), cwd=str(cwd) if cwd and Path(cwd).is_dir() else None, start_new_session=True,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def _run_script(path: str) -> None:
+    """Run a stop script to its end (two minutes at most)."""
+    subprocess.run(_command(path), capture_output=True, timeout=120)

@@ -9,29 +9,39 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import hashlib
 import hmac
 import io
 import json
+import re
 import time
 from pathlib import Path
 
 from aiohttp import web
 
-from . import scorecard
+from . import improve, scorecard
 from .core import FEED_KINDS, IDLE_RE, LIVE, MAX_UPLOAD, Blocked, _inbox_match, dumps
 
 WEB = Path(__file__).resolve().parent.parent / "web"
+# The page as it was before the 2026-11-29 redesign, served at /classic for a while: the director's one-tap way back.
+# Same API; its own index, scripts and stylesheet under /classic/static (fonts and icons are the shared ones in web/).
+CLASSIC = Path(__file__).resolve().parent.parent / "web-classic"
 COOKIE = "mc_session"
+REPLAY = 2000  # events a reconnecting page is sent; past this many it reloads its state instead
+PING = 20  # seconds between keep-alive pings on a quiet stream
 
 
 def make_app(ctx) -> web.Application:
     cfg, db, mgr, projects, monitor = ctx.cfg, ctx.db, ctx.manager, ctx.projects, ctx.monitor
     token = cfg.token()
+    director = cfg.director_secret()  # what the logged-in browser holds; agents can read the token, not this
 
     def authed(req) -> bool:
         c = req.cookies.get(COOKIE, "")
         h = req.headers.get("Authorization", "").removeprefix("Bearer ")
-        return any(x and hmac.compare_digest(x, token) for x in (c, h))
+        # A browser that logged in before 2026-11-28 still holds the token as its cookie: it keeps ordinary access, but
+        # the director's own actions ask it to log in again (from_browser)
+        return any(x and hmac.compare_digest(x, token) for x in (c, h)) or bool(c and hmac.compare_digest(c, director))
 
     @web.middleware
     async def guard(req, handler):
@@ -51,7 +61,7 @@ def make_app(ctx) -> web.Application:
         resp.headers.setdefault("Cache-Control", "no-store")
         resp.headers.setdefault("X-Content-Type-Options", "nosniff")
         resp.headers.setdefault("Referrer-Policy", "no-referrer")
-        if req.path == "/" or req.path.endswith(".html"):
+        if req.path in ("/", "/classic", "/classic/") or req.path.endswith(".html"):
             resp.headers["Content-Security-Policy"] = ("default-src 'self'; img-src 'self' data:; "
                                                        "style-src 'self' 'unsafe-inline'; script-src 'self'")
         return resp
@@ -65,30 +75,52 @@ def make_app(ctx) -> web.Application:
     def j(data, status=200):
         return web.json_response(data, status=status, dumps=dumps)
 
+    def j_tagged(req, data):
+        """A large read the page refetches on every live change (a lab, its work queue): with an ETag, so a page that
+        already holds this exact content (If-None-Match) gets a 304 instead of the whole body again."""
+        text = dumps(data)
+        tag = '"' + hashlib.sha1(text.encode("utf-8")).hexdigest()[:20] + '"'
+        if tag in [x.strip() for x in req.headers.get("If-None-Match", "").split(",")]:
+            return web.Response(status=304, headers={"ETag": tag})
+        return web.Response(text=text, content_type="application/json", headers={"ETag": tag})
+
     # ---- page --------------------------------------------------------------------------------
     async def index(req):
         return web.FileResponse(WEB / "index.html")
 
+    async def classic(req):
+        return web.FileResponse(CLASSIC / "index.html")
+
     async def service_worker(req):  # served from the root so it may control the whole page
         return web.FileResponse(WEB / "sw.js", headers={"Content-Type": "application/javascript",
-                                                         "Service-Worker-Allowed": "/"})
+                                                         "Service-Worker-Allowed": "/", "Cache-Control": "no-cache"})
 
     async def login_check(req):
-        return j({"authed": authed(req)})
+        c = req.cookies.get(COOKIE, "")
+        return j({"authed": authed(req), "director": bool(c and hmac.compare_digest(c, director))})
 
     async def login(req):
+        """The browser logs in with the director's login code (`python -m mc login-code`, kept in private/, out of the
+        agents' reach) and then holds the director session. The token, which agents can read, still logs a browser in,
+        but only to ordinary access: exchanging the token for the director session would let any agent do what only
+        the director may (publish, the real machines' controls, the research dataset). 2026-11-29 security review."""
         b = await body(req)
-        if not hmac.compare_digest(str(b.get("token", "")), token):
+        code = str(b.get("token", ""))
+        if code and hmac.compare_digest(code, director):
+            value = director
+        elif code and hmac.compare_digest(code, token):
+            value = token  # ordinary access: director actions ask for the login code
+        else:
             await asyncio.sleep(1)
-            return j({"error": "wrong token"}, 401)
-        r = j({"ok": True})
-        r.set_cookie(COOKIE, token, httponly=True, samesite="Strict", max_age=90 * 86400,
+            return j({"error": "wrong code"}, 401)
+        r = j({"ok": True, "director": value == director})
+        r.set_cookie(COOKIE, value, httponly=True, samesite="Strict", max_age=90 * 86400,
                      secure=req.secure or req.headers.get("X-Forwarded-Proto") == "https")
         return r
 
     # ---- overview ------------------------------------------------------------------------------
     async def state(req):
-        return j({"now": time.time(), "providers": {n: p.status() for n, p in mgr.providers.items()},
+        return j({"now": time.time(), "providers": {n: p.status() for n, p in mgr.providers.items()}, "providers_on": mgr.providers_on(),
                   "projects": projects.list(), "sessions": db.sessions(include_archived=req.query.get("archived") == "1"),
                   "approvals": db.approvals(), "usage": monitor.summary(), "host": monitor.host(),
                   "repos": projects.repo_activity(db), "last_event": (db.q("select max(id) m from events")[0]["m"] or 0),
@@ -147,7 +179,8 @@ def make_app(ctx) -> web.Application:
                                  by="director", pid=pid)
             else:
                 mgr.queue_act(str(b.get("action") or ""), str(b.get("id") or ""), b.get("provider"), b.get("load"))
-        return j(await asyncio.to_thread(work_view, pid))
+            mgr.note_reason(str(b.get("id") or ""), b.get("reason") or None)  # optional: why the director stepped in
+        return j_tagged(req, await asyncio.to_thread(work_view, pid))
 
     async def stream(req):
         resp = web.StreamResponse(headers={"Content-Type": "text/event-stream", "Cache-Control": "no-store",
@@ -155,15 +188,28 @@ def make_app(ctx) -> web.Application:
         await resp.prepare(req)
         q = ctx.hub.subscribe()
         try:
-            after = int(req.query.get("after") or req.headers.get("Last-Event-ID") or 0)
+            # The browser's own reconnects send Last-Event-ID (the last event it got) while repeating the URL it first
+            # opened, so the later of the two is where this client stands
+            def num(x):
+                try:
+                    return int(x or 0)
+                except ValueError:
+                    return 0
+            after = max(num(req.query.get("after")), num(req.headers.get("Last-Event-ID")))
             if after:  # replay what this client missed while disconnected
-                for e in db.events_since(after, 2000):
-                    await resp.write(f"id: {e['id']}\ndata: {dumps({'type': 'event', 'event': e})}\n\n".encode())
+                missed = db.events_since(after, REPLAY + 1)
+                if len(missed) > REPLAY:  # too much to replay: the page reloads its state instead of showing a gap
+                    await resp.write(f"data: {dumps({'type': 'resync'})}\n\n".encode())
+                else:
+                    for e in missed:
+                        await resp.write(f"id: {e['id']}\ndata: {dumps({'type': 'event', 'event': e})}\n\n".encode())
             await resp.write(b": connected\n\n")
             while True:
                 try:
-                    msg = await asyncio.wait_for(q.get(), 20)
+                    msg = await asyncio.wait_for(q.get(), PING)
                 except asyncio.TimeoutError:
+                    if q not in ctx.hub.subs:  # dropped for falling behind: end the stream so the browser reconnects
+                        break
                     await resp.write(b": ping\n\n")
                     continue
                 eid = (msg.get("event") or {}).get("id")
@@ -211,7 +257,8 @@ def make_app(ctx) -> web.Application:
 
     async def send(req):
         b = await body(req)
-        return j(await mgr.send(req.match_info["sid"], b.get("text", ""), via=b.get("via"), files=b.get("files") or None))
+        return j(await mgr.send(req.match_info["sid"], b.get("text", ""), via=b.get("via"), files=b.get("files") or None,
+                                reason=b.get("reason") or None))
 
     async def upload(req):
         """One attachment for a session, streamed to its upload folder (the body is the file; ?name= its name)."""
@@ -233,7 +280,7 @@ def make_app(ctx) -> web.Application:
 
     async def review(req):
         b = await body(req)
-        return j(await mgr.review(b.get("sessions") or [], b.get("provider") or "codex", model=b.get("model") or None,
+        return j(await mgr.review(b.get("sessions") or [], b.get("provider") or None, model=b.get("model") or None,
                                   watch=bool(b.get("watch", True)), question=b.get("question", "")))
 
     async def action(req):
@@ -335,7 +382,60 @@ def make_app(ctx) -> web.Application:
 
     # ---- research labs ---------------------------------------------------------------------------
     async def labs(req):
-        return j({"labs": await asyncio.to_thread(ctx.labs.list)})
+        return j({"labs": await asyncio.to_thread(ctx.labs.list, req.query.get("all") == "1")})
+
+    # ---- lab management and the platform's limits (mc/manage.py): reads for anyone logged in, changes the director's --
+    def refused(e) -> web.Response:
+        return j({"error": str(e), "fields": getattr(e, "fields", None) or {}}, 400)
+
+    async def limits(req):
+        from . import manage
+        if req.method == "POST":
+            from_browser(req, "the limits change only from the director's own browser")
+            try:
+                return j(await asyncio.to_thread(manage.set_limits, mgr, (await body(req)).get("changes") or {}))
+            except ValueError as e:
+                return refused(e)
+        return j(await asyncio.to_thread(manage.limits_view, mgr))
+
+    async def lab_settings(req):
+        from . import manage
+        pid = req.match_info["pid"]
+        if req.method == "POST":
+            from_browser(req, "a lab's settings change only from the director's own browser")
+            try:
+                return j(await asyncio.to_thread(manage.set_lab, mgr, pid, (await body(req)).get("changes") or {}))
+            except ValueError as e:
+                return refused(e)
+        return j(await asyncio.to_thread(manage.lab_view, mgr, pid))
+
+    async def lab_running(req):
+        from . import manage
+        from_browser(req, "pausing and resuming a lab is the director's, from his own browser")
+        try:
+            return j(await asyncio.to_thread(manage.set_running, mgr, req.match_info["pid"], bool((await body(req)).get("on"))))
+        except ValueError as e:
+            return refused(e)
+
+    async def lab_archive(req):
+        from . import manage
+        from_browser(req, "archiving a lab is the director's, from his own browser")
+        try:
+            return j(await asyncio.to_thread(manage.set_archived, mgr, req.match_info["pid"], bool((await body(req)).get("archived"))))
+        except ValueError as e:
+            return refused(e)
+
+    async def onboard(req):
+        """Create or import a lab (`/api/onboard`), or only check the form (`/api/onboard/check`): all or nothing."""
+        from . import manage
+        from_browser(req, "labs are created only from the director's own browser")
+        b = await body(req)
+        try:
+            if req.path.endswith("/check"):
+                return j({"ok": True, "plan": await asyncio.to_thread(manage.plan, mgr, b)})
+            return j(await asyncio.to_thread(manage.onboard, ctx, b))
+        except ValueError as e:
+            return refused(e)
 
     async def lab(req):
         pid = req.match_info["pid"]
@@ -344,14 +444,21 @@ def make_app(ctx) -> web.Application:
         checks = [s for s in db.sessions(include_archived=True) if s["relation"] == "verify"
                   and str(s.get("target") or "").startswith(f"lab:{pid}:") and s.get("verdict")]
         audit = await asyncio.to_thread(ctx.labs.audit, pid, checks) if out.get("available") else []
-        pc, ap = cfg.get("publish") or {}, cfg.get("autopilot") or {}
+        pc, ap = mgr.publish_conf(pid), cfg.get("autopilot") or {}
+        from .core import SAME_FAMILY  # a publication whose claims were checked by the same family says so in its dialog
+        same = lambda p: [s["title"] for s in checks if SAME_FAMILY in str(s.get("title") or "")  # noqa: E731
+                          and str(s.get("target") or "").split(":", 2)[-1] in {str(c).split(":")[0].strip() for c in p.get("claims") or []}]
         launched = [e for e in db.get_state("autopilot_log", []) if e.get("pid") == pid and time.time() - e["ts"] < 86400]
-        return j({**out, "steward": steward, "checks": cfg.get("lab_checks") or {}, "audit": audit,
+        own = mgr.lab_conf(pid)
+        state = "archived" if own.get("archived") else "paused" if own.get("paused") else "autonomous" if pid in (ap.get("labs") or []) else "manual"
+        return j_tagged(req, {**out, **({"publications": [{**p, "same_family": same(p)} for p in out["publications"]]} if out.get("publications") else {}),
+                  "steward": steward, "checks": {m: mgr.lab_checks(pid, m) for m in mgr.lab_methods(pid)}, "audit": audit,
+                  "methods": mgr.lab_methods(pid), "state": state,
                   "autopilot": {"enabled": pid in (ap.get("labs") or []), "today": len([e for e in launched if e.get("by") != "director"]),
-                                "max_per_day": int(ap.get("max_per_day", 4)), "max_concurrent": int(ap.get("max_concurrent", 2)),
+                                "max_per_day": int(own.get("max_per_day") or ap.get("max_per_day", 4)), "max_concurrent": int(own.get("max_concurrent") or ap.get("max_concurrent", 2)),
                                 "sessions": [e["session"] for e in launched]},
                   "work": await asyncio.to_thread(work_view, pid) if out.get("available") else None,
-                  "publish_to": pc.get("repo") or ("the configured repository" if pc.get("url") else None),
+                  "publish_to": pc.get("repo") or (re.sub(r"//[^/@]+@", "//", str(pc["url"])) if pc.get("url") else None),
                   "usage": project_usage(pid)})
 
     def project_usage(pid: str) -> dict:
@@ -400,21 +507,27 @@ def make_app(ctx) -> web.Application:
                                 headers={"Content-Disposition": f'attachment; filename="mission-control-tokens-{days}d.csv"'})
         return j({"days": days, "rows": rows, "plans": db.plan_history(since)})
 
-    def from_browser(req):
+    def from_browser(req, error: str = "publishing happens only from the Lab page in the director's browser"):
         """Publishing is the director's act: only a same-origin request from the logged-in browser counts, never the bearer
-        token that scripts, the CLI and agents on this machine use, so nothing can publish by accident from a command line."""
+        token that scripts, the CLI and agents on this machine use, so nothing can publish by accident from a command line.
+        The research dataset is read the same way, so an agent's script can't pull it through the API.
+        The cookie must hold the director's session secret (Config.director_secret), not the token: a script can send
+        any headers and any cookie it likes, but agents can read the token and not the secret. A browser still holding
+        the token from an older login is asked to log in again."""
         c = req.cookies.get(COOKIE, "")
-        if (not c or not hmac.compare_digest(c, token) or req.headers.get("Authorization")
+        if (not c or not hmac.compare_digest(c, director) or req.headers.get("Authorization")
                 or req.headers.get("Sec-Fetch-Site") != "same-origin" or req.headers.get("Sec-Fetch-Mode") not in ("cors", "same-origin")):
-            raise web.HTTPForbidden(text=json.dumps({"error": "publishing happens only from the Lab page in the director's browser"}),
-                                    content_type="application/json")
+            old = bool(c and hmac.compare_digest(c, token))
+            raise web.HTTPForbidden(text=json.dumps({"error": error + (". Log in with your login code (python -m mc login-code) on this device" if old else ""),
+                                                     "relogin": old}), content_type="application/json")
 
     async def launch(req):  # the steward's shell tool: queues a step (Spider Lab starts it in the director's order)
         b = await body(req)
         return j(await asyncio.to_thread(mgr.queue_from_steward, req.match_info["sid"], ctx.labs, str(b.get("kind") or ""),
                                          str(b.get("question") or ""), str(b.get("text") or ""), str(b.get("mode") or "audit"),
                                          b.get("provider") or None, str(b.get("load") or "tokens"), b.get("after"),
-                                         str(b.get("decision") or ""), str(b.get("why") or ""), str(b.get("done_when") or "")))
+                                         str(b.get("decision") or ""), str(b.get("why") or ""), str(b.get("done_when") or ""),
+                                         b.get("model") or None, bool(b.get("pin")), b.get("difficulty") or None))
 
     async def resolve(req):  # the steward's shell tool: closes a handed-back step with its outcome, or reopens one
         b = await body(req)
@@ -427,7 +540,8 @@ def make_app(ctx) -> web.Application:
             from_browser(req)  # the director's controls for real machines: never from a script or an agent
             b = await body(req)
             return j(await asyncio.to_thread(ctx.compute.act, str(b.get("action") or ""), b.get("n"), b.get("name")))
-        return j(await asyncio.to_thread(ctx.compute.status))
+        # the page polls this every few seconds and a full reading takes about a second: a recent one is answered at once
+        return j(await asyncio.to_thread(ctx.compute.status_cached))
 
     card_cache: dict = {}
 
@@ -445,18 +559,34 @@ def make_app(ctx) -> web.Application:
     async def lab_publish(req):
         from_browser(req)
         b = await body(req)
-        return j(await mgr.publish(req.match_info["pid"], ctx.labs, str(b.get("slug") or ""), bool(b.get("authors_ok"))))
+        if not str(b.get("manifest") or ""):  # the director approves exactly what the dialog showed (labs.manifest_sha)
+            raise ValueError("reopen the publish dialog: the approval has to name what you read")
+        return j(await mgr.publish(req.match_info["pid"], ctx.labs, str(b.get("slug") or ""), bool(b.get("authors_ok")),
+                                   manifest=str(b["manifest"])))
 
     async def lab_withdraw(req):
         from_browser(req)
         return j(await mgr.withdraw(req.match_info["pid"], ctx.labs, str((await body(req)).get("slug") or "")))
+
+    async def advisor(req):
+        """The director's advisor (mc/advisor.py): GET is the Right-now digest and the conversations; POST is the director's
+        message, from his browser only, since only his messages there can be relayed in his name."""
+        from . import advisor as adv
+        if req.method == "POST":
+            from_browser(req, "the advisor takes the director's messages from his own browser only")
+            b = await body(req)
+            s = await mgr.ask_advisor(str(b.get("text") or ""), b.get("session") or None, bool(b.get("new")))
+            return j({"session": s})
+        d = await asyncio.to_thread(adv.digest, mgr)
+        convs = sorted(mgr.advisor_sessions(), key=lambda s: -float(s.get("updated") or 0))[:30]
+        return j({"digest": d, "text": adv.digest_text(d), "sessions": convs})
 
     async def lab_file(req):
         return j(await asyncio.to_thread(ctx.labs.file, req.match_info["pid"], req.query.get("path", "")))
 
     async def lab_steward(req):
         b = await body(req)
-        return j(await mgr.start_steward(req.match_info["pid"], ctx.labs, b.get("provider") or "claude", b.get("model") or None))
+        return j(await mgr.start_steward(req.match_info["pid"], ctx.labs, b.get("provider") or None, b.get("model") or None))
 
     async def lab_decide(req):
         b = await body(req)
@@ -473,7 +603,7 @@ def make_app(ctx) -> web.Application:
 
     async def lab_investigate(req):
         b = await body(req)
-        return j(await mgr.lab_investigate(req.match_info["pid"], ctx.labs, b.get("question", ""), b.get("provider") or "codex",
+        return j(await mgr.lab_investigate(req.match_info["pid"], ctx.labs, b.get("question", ""), b.get("provider") or None,
                                            b.get("model") or None, b.get("task", "")))
 
     async def eval_time(req):  # the evaluation plan's passive measure: seconds per view per day, kept locally
@@ -487,7 +617,7 @@ def make_app(ctx) -> web.Application:
 
     async def lab_lesson(req):
         b = await body(req)
-        return j(await mgr.lab_lesson(req.match_info["pid"], ctx.labs, b.get("provider") or "claude", b.get("model") or None))
+        return j(await mgr.lab_lesson(req.match_info["pid"], ctx.labs, b.get("provider") or None, b.get("model") or None))
 
     async def lab_refresh(req):  # fetch the lab's repository now instead of waiting for the next refresh
         s = ctx.labs.spec(req.match_info["pid"])
@@ -495,10 +625,46 @@ def make_app(ctx) -> web.Application:
             await asyncio.to_thread(projects.clone, s["repo"], True)
         return await lab(req)
 
+    private = "the research dataset is shown only in the director's browser (scripts and agents can't read it through the API)"
+
+    async def improve_view(req):  # self-improvement: the records' summary and the experiments' readings, for the director
+        from_browser(req, private)
+        return j(await asyncio.to_thread(improve.summary, db))
+
+    async def improve_action(req):  # stop an experiment: the director's act (register and amend run from the CLI)
+        from_browser(req, private)
+        b = await body(req)
+        try:
+            if req.match_info["action"] == "stop":
+                return j(await asyncio.to_thread(improve.stop, db, str(b.get("id") or ""), str(b.get("note") or "")))
+        except ValueError as e:
+            return j({"error": str(e)}, 400)
+        return j({"error": "unknown action"}, 404)
+
+    async def push_status(req):  # the phone's notifications: Spider Lab's public key, the devices, the settings
+        return j(await asyncio.to_thread(ctx.notifier.status))
+
+    async def push_action(req):
+        act, b, n = req.match_info["action"], await body(req), ctx.notifier
+        try:
+            if act == "subscribe":
+                return j(await asyncio.to_thread(n.subscribe, b.get("subscription") or {}, req.headers.get("User-Agent", "")))
+            if act == "unsubscribe":
+                return j(await asyncio.to_thread(n.unsubscribe, str(b.get("endpoint") or "")))
+            if act == "settings":
+                await asyncio.to_thread(n.set_settings, b)
+                return j(await asyncio.to_thread(n.status))
+            if act == "test":
+                return j(await asyncio.to_thread(n.test))
+        except ValueError as e:
+            return j({"error": str(e)}, 400)
+        return j({"error": f"unknown action {act}"}, 404)
+
     app = web.Application(middlewares=[guard], client_max_size=4 * 1024 * 1024)
     app.add_routes([
-        web.get("/", index), web.get("/sw.js", service_worker), web.get("/api/login", login_check), web.post("/api/login", login), web.get("/api/state", state),
-        web.get("/api/stream", stream), web.get("/api/usage/ledger", usage_ledger), web.get("/api/scorecard", scorecard_view), web.post("/api/labs/{pid}/publish", lab_publish), web.get("/api/compute", compute), web.get("/api/labs/{pid}/work", work), web.post("/api/labs/{pid}/work", work), web.post("/api/compute", compute), web.post("/api/sessions/{sid}/launch", launch), web.post("/api/sessions/{sid}/resolve", resolve), web.post("/api/labs/{pid}/withdraw", lab_withdraw), web.post("/api/sessions", create), web.post("/api/review", review),
+        web.get("/", index), web.get("/classic", classic), web.get("/classic/", classic),
+        web.static("/classic/static", CLASSIC, show_index=False), web.get("/sw.js", service_worker), web.get("/api/login", login_check), web.post("/api/login", login), web.get("/api/state", state),
+        web.get("/api/stream", stream), web.get("/api/usage/ledger", usage_ledger), web.get("/api/scorecard", scorecard_view), web.post("/api/labs/{pid}/publish", lab_publish), web.get("/api/compute", compute), web.get("/api/labs/{pid}/work", work), web.post("/api/labs/{pid}/work", work), web.post("/api/compute", compute), web.post("/api/sessions/{sid}/launch", launch), web.post("/api/sessions/{sid}/resolve", resolve), web.post("/api/labs/{pid}/withdraw", lab_withdraw), web.get("/api/advisor", advisor), web.post("/api/advisor", advisor), web.post("/api/sessions", create), web.post("/api/review", review),
         web.get("/api/claude/local", local_claude), web.post("/api/claude/adopt", adopt), web.get("/api/sessions/{sid}", session),
         web.post("/api/sessions/{sid}/send", send), web.post("/api/sessions/{sid}/upload", upload), web.post("/api/sessions/{sid}/{action}", action),
         web.get("/api/sessions/{sid}/handoff", handoff_preview), web.get("/api/sessions/{sid}/workspace", workspace),
@@ -510,7 +676,11 @@ def make_app(ctx) -> web.Application:
         web.post("/api/labs/{pid}/clarify", lab_clarify),
         web.post("/api/labs/{pid}/refresh", lab_refresh), web.post("/api/labs/{pid}/check", lab_check),
         web.post("/api/labs/{pid}/lesson", lab_lesson), web.post("/api/labs/{pid}/investigate", lab_investigate),
-        web.post("/api/eval/time", eval_time),
+        web.post("/api/eval/time", eval_time), web.get("/api/push", push_status), web.post("/api/push/{action}", push_action),
+        web.get("/api/improve", improve_view), web.post("/api/improve/{action}", improve_action),
+        web.get("/api/limits", limits), web.post("/api/limits", limits), web.post("/api/onboard", onboard), web.post("/api/onboard/check", onboard),
+        web.get("/api/labs/{pid}/settings", lab_settings), web.post("/api/labs/{pid}/settings", lab_settings),
+        web.post("/api/labs/{pid}/running", lab_running), web.post("/api/labs/{pid}/archive", lab_archive),
         web.static("/static", WEB, show_index=False),
     ])
     return app

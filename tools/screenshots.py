@@ -12,6 +12,10 @@ ROOT = Path(__file__).resolve().parent.parent
 URL = "http://127.0.0.1:8772/"
 OUT = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "docs" / "screenshots"
 TOKEN = (Path.home() / ".spiderlab-synthetic" / "token").read_text().strip()
+CODE_FILE = Path.home() / ".spiderlab-synthetic" / "private" / "director-session"  # the synthetic director's login code
+CODE = CODE_FILE.read_text().strip() if CODE_FILE.exists() else ""
+LOGIN = """async ([code, token]) => { const post = (b) => fetch('/api/login', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(b)});
+  let r = code ? await post({token: code, code}) : null; if (!r || r.status !== 200) await post({token}); }"""
 
 
 def open_page(b, width, height, mobile=False):
@@ -19,13 +23,15 @@ def open_page(b, width, height, mobile=False):
                         color_scheme="dark")
     page = ctx.new_page()
     page.goto(URL)
-    page.evaluate("t => fetch('/api/login', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({token: t})})", TOKEN)
+    page.evaluate(LOGIN, [CODE, TOKEN])
     page.evaluate("() => { localStorage.setItem('mc-recap', ''); localStorage.setItem('mc-lastlook', String(Date.now() / 1000)); }")
     return ctx, page
 
 
-def view(page, name, lab=None, wait=6000):
-    page.evaluate(f"() => {{ localStorage.setItem('mc-view', '{name}'); {f'localStorage.setItem(`mc-lab`, `{lab}`);' if lab else ''} }}")
+def view(page, name, lab=None, wait=6000, box=None):
+    """Opens a place; for a lab, `box` is which of its four boxes is open (dirs, ops, blocked, needs, or none)."""
+    page.evaluate(f"() => {{ localStorage.setItem('sl-view', '{name}'); localStorage.setItem('mc-panes', '[]'); localStorage.removeItem('sl-adv'); "
+                  f"{f'localStorage.setItem(`mc-lab`, `{lab}`);' if lab else ''} {f'localStorage.setItem(`sl-labbox-{lab}`, `{box}`);' if lab and box else ''} }}")
     page.goto(URL + "?shot=" + name)
     page.wait_for_timeout(wait)
 
@@ -35,30 +41,40 @@ def main():
     with sync_playwright() as p:
         b = p.chromium.launch()
         ctx, page = open_page(b, 1360, 900)
-        view(page, "lab", "comb", 9000)
+        view(page, "labs", "comb", 9000, box="needs")
         page.screenshot(path=str(OUT / "lab.png"))
-        page.evaluate("() => { LAB.q = 'Q-001'; renderLab(); }")
+        page.evaluate("() => SL.openQuestion('Q-001')")
         page.wait_for_timeout(800)
-        page.evaluate("() => { const s = [...document.querySelectorAll('#lab h3')].find(h => /Where it stands/.test(h.textContent)); if (s) s.scrollIntoView({block: 'start'}); }")
+        page.evaluate("() => { const s = [...document.querySelectorAll('#qpage h2')].find(h => /Where it stands/.test(h.textContent)); if (s) s.scrollIntoView({block: 'start'}); }")
         page.wait_for_timeout(500)
         page.screenshot(path=str(OUT / "question.png"))
-        view(page, "usage", None, 9000)
-        page.evaluate("() => document.querySelector('section.tokens')?.scrollIntoView({block: 'start'})")
+        view(page, "compute", None, 9000)
+        page.evaluate("() => document.querySelector('#c-score')?.scrollIntoView({block: 'start'})")
         page.wait_for_timeout(600)
         page.screenshot(path=str(OUT / "scorecard.png"))
-        page.evaluate("() => document.querySelector('section.plans')?.scrollIntoView({block: 'start'})")
+        page.evaluate("() => document.querySelector('#c-plans')?.scrollIntoView({block: 'start'})")
         page.wait_for_timeout(1800)
         page.screenshot(path=str(OUT / "compute.png"))
-        view(page, "chats", None, 5000)
+        view(page, "sessions", None, 5000)
         sid = page.evaluate("() => [...S.sessions.values()].find(s => /n ≤ 44 with symmetry/.test(s.title))?.id")
         if sid:
-            page.evaluate(f"() => openSession('{sid}')")
+            page.evaluate(f"() => SL.openSession('{sid}')")
             page.wait_for_timeout(2500)
         page.screenshot(path=str(OUT / "session.png"))
         ctx.close()
         ctx, page = open_page(b, 390, 844, mobile=True)
-        view(page, "lab", "comb", 9000)
+        view(page, "labs", "comb", 9000, box="needs")
         page.screenshot(path=str(OUT / "phone-lab.png"))
+        # Findings open, the first direction's findings unfolded
+        page.click("#box-dirs")
+        page.wait_for_timeout(400)
+        page.evaluate("() => { const d = document.querySelector('#lab-panel details.dir-find'); if (d) d.open = true; "
+                      "document.querySelector('#v-labs').scrollTop = document.querySelector('#lab-over').offsetTop - 12; }")
+        page.wait_for_timeout(500)
+        page.screenshot(path=str(OUT / "phone-findings.png"))
+        page.evaluate("() => { const d = document.querySelector('#lab-panel details.dir-find'); if (d) d.open = false; }")
+        view(page, "advisor", None, 5000)  # the ask box on top, the Right-now digest under it
+        page.screenshot(path=str(OUT / "phone-advisor.png"))
         ctx.close()
         b.close()
     print("screenshots in", OUT)

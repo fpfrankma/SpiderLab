@@ -210,14 +210,19 @@ class Labs:
                 # `"lab": {"require_formal": true}`: Lean is the last step before a result goes public (formal_gate)
                 "require_formal": bool(lab.get("require_formal"))}
 
-    def list(self) -> list[dict]:
+    def list(self, include_archived: bool = False) -> list[dict]:
+        """Every lab with a repository; an archived one (the director archived it: kept, nothing runs) only on request."""
         out = []
         for pid in self.cfg.projects:
+            conf = (self.cfg.projects[pid].get("lab") or {}) if isinstance(self.cfg.projects[pid].get("lab"), dict) else {}
+            if conf.get("archived") and not include_archived:
+                continue
             s = self.spec(pid)
             if s:
                 lab = self.read(pid)
                 out.append({"id": pid, "name": s["name"], "available": lab["available"],
-                            "objective": (lab.get("lab") or {}).get("objective"), "updated": lab.get("updated")})
+                            "objective": (lab.get("lab") or {}).get("objective"), "updated": lab.get("updated"),
+                            "archived": bool(conf.get("archived")), "paused": bool(conf.get("paused") or conf.get("archived"))})
         return out
 
     def read(self, pid: str) -> dict:
@@ -280,6 +285,9 @@ class Labs:
             if str(p.get("kind", "result")).lower() in ("result", "note"):
                 p["gate"] += publication_leaks(p, private, {f: (blob_bytes(clone, b) if b else None) for f, b in p["file_blobs"].items()})
             p["preview"] = public_readme(p, lab_meta.get("name") or pid, "(publication date)")
+            # the README Spider Lab writes carries claim text, who verified each claim and the lab's name: scanned too
+            p["gate"] += [f"public README: {x}" for x in leak_scan(p["preview"], private)]
+            p["manifest"] = manifest_sha(p)
         when = git(clone, "log", "-1", "--format=%cI", ref, check=False).stdout.strip()
         out = {"available": True, "spec": s, "sha": sha[:9], "updated": when, "lab": lab_meta, "overview": overview,
                "formal_claims": formal_claims,
@@ -505,7 +513,9 @@ class Labs:
         return issues
 
     def file(self, pid: str, path: str) -> dict:
-        """A file the lab links as evidence: from the lab branch, else the research branch."""
+        """A file the lab links as evidence: from the lab branch, else the research branch. A path is tried from the
+        repository's root, then from the lab's folder: the lab's own pages (its overview, briefings) link files
+        relative to that folder, e.g. `briefings/2026-11-26.md` for `lab/briefings/2026-11-26.md`."""
         s = self.spec(pid)
         if not s:
             raise ValueError("no lab")
@@ -513,10 +523,12 @@ class Labs:
         if ".." in path.split("/"):
             raise ValueError("bad path")
         clone = self.cfg.dir / "repos" / s["repo"]
-        for branch in (s["branch"], s["base"]):
-            r = git(clone, "show", f"origin/{branch}:{path}", check=False)
-            if r.returncode == 0:
-                return {"path": path, "branch": branch, "text": r.stdout[:400_000], "markdown": path.lower().endswith(".md")}
+        tries = [path] + ([f"{s['path']}/{path}"] if s["path"] and not path.startswith(s["path"] + "/") else [])
+        for p in tries:
+            for branch in (s["branch"], s["base"]):
+                r = git(clone, "show", f"origin/{branch}:{p}", check=False)
+                if r.returncode == 0:
+                    return {"path": p, "branch": branch, "text": r.stdout[:400_000], "markdown": p.lower().endswith(".md")}
         raise ValueError(f"{path} isn't in the lab's repository")
 
 
@@ -595,16 +607,21 @@ def claim_standing(text: str) -> dict:
 
 
 def formal_gate(pub: dict, questions: list[dict]) -> list[str]:
-    """For a lab that requires Lean before publishing: each claim a result publishes must be formalized (kernel check
-    and statement audit recorded, in full or a stated part), unless the record's `formal_exception` says why it can't
-    be, for the director to accept when they publish."""
+    """For a lab that requires Lean before publishing: each claim a result publishes must be formalized in full (kernel
+    check and statement audit recorded for a theorem stating the whole claim). A claim formalized only in parts, or not
+    at all, passes only when the record's `formal_exception` names exactly what isn't formalized and why, which the
+    director reads in the publish dialog (the director's rule, 2026-11-28: hundreds of kernel-checked parts must not
+    read as the theorem)."""
     if str(pub.get("kind", "result")).lower() not in ("result", "note") or str(pub.get("formal_exception") or "").strip():
         return []
     out, by_id = [], {str(q.get("id")): q for q in questions}
     for ref in pub.get("claims") or []:
         qid, _, cid = str(ref).partition(":")
         axis = ((by_id.get(qid.strip()) or {}).get("axes") or {}).get(cid.strip() or "C1", {})
-        if axis.get("formal") not in ("full", "part"):
+        if axis.get("formal") == "part":
+            out.append(f"{ref} is formalized in Lean only in parts: publishing it needs the record's `formal_exception` "
+                       "to name exactly what isn't formalized")
+        elif axis.get("formal") != "full":
             out.append(f"{ref} isn't formalized in Lean yet: this lab formalizes before publishing (or the record's "
                        "`formal_exception` says why it can't be)")
     return out
@@ -756,6 +773,14 @@ def file_bytes(clone: Path, refs: list[str], paths: list) -> dict:
     return {p: (blob_bytes(clone, b) if b else None) for p, b in file_blobs(clone, refs, paths).items()}
 
 
+def manifest_sha(pub: dict) -> str:
+    """A fingerprint of exactly what a publication puts in public: its title, the README as the dialog previews it, and
+    each file's git blob. The director's Publish names it, and publish() refuses if the record changed since."""
+    import hashlib
+    return hashlib.sha256(json.dumps({"slug": pub.get("slug"), "title": pub.get("title"), "readme": pub.get("preview"),
+                                      "files": pub.get("file_blobs") or {}}, sort_keys=True).encode()).hexdigest()[:16]
+
+
 def public_readme(pub: dict, lab_name: str, date: str) -> str:
     """What the public repository shows for one publication: its public text, its claims and how each was checked, files."""
     lines = [f"# {pub.get('title') or pub['slug']}", "", f"*{date} · {lab_name}*", "", str((pub.get("sections") or {}).get("Public text", "")).strip(), ""]
@@ -869,7 +894,7 @@ def publication_road(pid: str, d: dict, sessions: list[dict], stranded: set) -> 
         axes, allc = q.get("axes") or {}, [c for c, _ in ok_c + open_c]
         fz = [c for c in allc if (axes.get(c) or {}).get("formal") in ("full", "part")]
         if allc:
-            steps.append({"ok": len(fz) == len(allc), "optional": not (d.get("spec") or {}).get("require_formal"),
+            steps.append({"ok": all(axes[c]["formal"] == "full" for c in allc if c in fz) and len(fz) == len(allc), "optional": not (d.get("spec") or {}).get("require_formal"),
                           "text": ("formalized in Lean: " + ", ".join(c + (" (part)" if axes[c]["formal"] == "part" else "") for c in fz)
                                    + (f"; not yet: {', '.join(c for c in allc if c not in fz)}" if len(fz) < len(allc) else ""))
                           if fz else "not formalized in Lean yet (kernel check and statement audit)"})

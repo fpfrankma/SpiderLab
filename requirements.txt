@@ -3,3 +3,5 @@ claude-agent-sdk>=0.2.189
 aiohttp>=3.9
 # This PC's load and the compute desk's core reservation.
 psutil>=5.9
+# The phone's push notifications (Web Push: VAPID signing and aes128gcm encryption, mc/push.py).
+cryptography>=42

@@ -1023,3 +1023,59 @@ table.score tr:first-child th { padding-top: 0; }
 .axes { display: flex; flex-wrap: wrap; gap: 4px 10px; margin-top: 4px; font-size: 11.5px; }
 .ax { color: var(--text-3); } .ax.on { color: var(--sage); }
 .scorecard .fold-in { margin-top: 12px; } .scorecard .fold-in > summary { cursor: pointer; color: var(--text-2); }
+
+/* The Home Screen app (iPhone, display-mode standalone). The status bar is translucent, so the page starts under the
+   clock, and iOS's 100dvh there doesn't match the screen: each tab's top hid behind the status bar and a gap opened
+   under the tab rail (2026-11-28). Pin the app to the screen's edges and start everything below the status bar once,
+   here, instead of each header adding the inset itself. The browser and the desktop are unchanged. */
+@media (display-mode: standalone) {
+  .app { position: fixed; inset: 0; height: auto; padding-top: env(safe-area-inset-top); background: var(--bg); }
+  .side-head { padding-top: 18px; }
+  .login { padding-top: calc(16px + env(safe-area-inset-top)); }
+}
+@media (display-mode: standalone) and (max-width: 860px) {
+  .pane-head { padding-top: 10px; }
+  .qback { padding-top: 8px; }
+}
+
+/* Lab, 2026-11-28 consolidation: a direction card carries its goal, what is established and what is open (the old
+   Findings section and the Work board's "Toward publication" folded in); Work is the operational board only. */
+.gl-row.warn > span:last-child { color: var(--amber); } .gl-row.warn a { color: var(--amber); text-decoration: underline dotted; }
+.dirs { display: grid; gap: 14px; }
+.dir { background: var(--surface); border: 1px solid var(--hair); border-radius: var(--r); padding: 15px 18px; display: grid; gap: 8px; cursor: pointer; position: relative; min-width: 0; transition: border-color .2s; }
+.dir:hover { border-color: var(--border); }
+.dir.primary { border-color: #4a4239; }
+.dir .qt > span { display: inline; }
+.dir .qx { -webkit-line-clamp: 3; }
+.dir-k { margin-top: 4px; font: 600 10.5px var(--sans); letter-spacing: .1em; text-transform: uppercase; color: var(--text-3); }
+.cls { display: grid; gap: 1px; }
+.cl { display: grid; grid-template-columns: 92px minmax(0, 1fr); gap: 10px; align-items: baseline; padding: 4px 0; font-size: 13.5px; line-height: 1.45; color: var(--text); }
+.cl > .lb { text-align: center; }
+.cl-b { min-width: 0; overflow-wrap: anywhere; }
+.cl-b .axes { margin-left: 4px; }
+.obl { display: grid; gap: 2px; }
+.ob { display: grid; grid-template-columns: 18px minmax(0, 1fr); gap: 6px; font-size: 13.5px; line-height: 1.45; color: var(--text-2); overflow-wrap: anywhere; }
+.ob-m { text-align: center; font-weight: 600; color: var(--text-3); }
+.ob.s0 .ob-m { color: var(--sage); } .ob.s0 { color: var(--text); } .ob.s1 .ob-m { color: var(--accent); } .ob.pub .ob-m { color: var(--amber); } .ob.obst .ob-m { color: var(--burgundy); }
+.ob .warn { color: var(--amber); }
+.dir-foot { padding-top: 4px; border-top: 1px solid var(--hair); }
+.wk-brief { margin-top: 2px; }
+.wk-brief > summary { cursor: pointer; list-style: none; font-size: 12px; color: var(--text-3); width: max-content; }
+.wk-brief > summary::-webkit-details-marker { display: none; }
+.wk-brief > summary::before { content: "▸ "; } .wk-brief[open] > summary::before { content: "▾ "; }
+.wk-brief > div { font-size: 12.5px; color: var(--text-2); line-height: 1.5; margin-top: 3px; overflow-wrap: anywhere; }
+.wk-more { margin: 4px 0 2px; } .wk-more > summary { color: var(--accent); }
+@media (max-width: 860px) {
+  .dir { padding: 13px 14px; }
+  .cl { display: block; }
+  .cl > .lb { display: inline-block; min-width: 0; margin-right: 6px; }
+  .work .avail { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+  .av { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; padding: 5px 9px; }
+  .work .board-head > .tiny { display: none; }
+}
+.ob .small { margin-left: 4px; padding: 1px 8px; }
+.ax.part { color: var(--amber); }
+@media (pointer: coarse) {
+  .wk-brief > summary { padding: 7px 10px 7px 0; }
+  button.ld { min-height: 30px; padding-top: 4px; padding-bottom: 4px; }
+}

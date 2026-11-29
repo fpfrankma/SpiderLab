@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import json
 import os
 import re
@@ -26,15 +27,16 @@ import secrets
 import shutil
 import sys
 import subprocess
+import threading
 import time
 import traceback
 from pathlib import Path
 
-from . import formal
+from . import formal, improve
 from .config import Config
 from .db import DB
-from .config import commit, git
-from .labs import FORMAT as LAB_FORMAT, blob_bytes, public_readme, publication_road, road_text, steward_workflow
+from .config import commit, commit_paths, git
+from .labs import FORMAT as LAB_FORMAT, blob_bytes, leak_scan, public_readme, publication_road, road_text, steward_workflow
 
 LIVE = {"starting", "running", "approval"}
 FEED_KINDS = ["user", "assistant", "approval", "turn", "system", "error", "verdict", "handoff", "suggestion"]
@@ -63,12 +65,16 @@ AUTOPILOT_NUDGE = (
     "publication gate):\n{road}\n\n"
     "Queue the plan's next steps with Spider Lab's `queue_task` and `queue_check` tools, and close handed-back steps "
     "with `resolve_step`, if you have them; otherwise from your shell:\n"
-    "  \"{py}\" \"{tool}\" {sid} task <question id> --provider codex|claude --load tokens|cpu|both --why \"<the milestone or obligation>\" --done-when \"<acceptance>\" [--after <step ids>] [--decision \"<inbox item>\"] --brief \"<the assignment>\"\n"
-    "  \"{py}\" \"{tool}\" {sid} check <question id> derivation|audit|reproduction|formalization|statement --load tokens|cpu|both --why \"<...>\" [--after <step ids>] --focus \"<what to check>\"\n"
-    "A `formalization` check formalizes claims in the repository's pinned Lean 4 + Mathlib project (lean/); Mission "
-    "Control's kernel check, not the agent, decides its verdict. Follow each one with a `statement` audit (after it), "
-    "which runs on the other model family and checks that the Lean statements say exactly what the claims say. A claim is "
-    "`formalized` only when both are confirmed for it.\n"
+    "  \"{py}\" \"{tool}\" {sid} task <question id> --provider codex|claude [--model <model>] [--difficulty routine|standard|hard] --load tokens|cpu|both --why \"<the milestone or obligation>\" --done-when \"<acceptance>\" [--after <step ids>] [--decision \"<inbox item>\"] --brief \"<the assignment>\"\n"
+    "  \"{py}\" \"{tool}\" {sid} check <question id> {modes} [--model <model>] --load tokens|cpu|both --why \"<...>\" [--after <step ids>] --focus \"<what to check>\"\n"
+    "A step can name a model (`model` in the tools, `--model` in the shell) when the plan calls for one, e.g. an Astra "
+    "proof consult; the model picks its provider. Models on offer now: {models}.\n"
+    "Give each step your difficulty estimate before it starts, in one word: routine, standard or hard (`difficulty`, "
+    "`--difficulty`). It is recorded as given and never changed afterwards.\n"
+    "Spider Lab runs pre-registered experiments on how it runs the labs; one may put a token-heavy task on the plan with "
+    "the most weekly headroom, and its confirmation says so. When a step's plan matters (an independent check written as "
+    "a task, continuity with a session's own work), give it `pin` (`--pin`) and no experiment changes it.\n"
+    "{formal}"
     "  \"{py}\" \"{tool}\" {sid} resolve <step id> done|failed|blocked|superseded|reopen --evidence \"<commit, branch or file>\" --note \"<what it showed>\" [--decision \"<inbox item>\"]\n"
     "{ahead}\n"
     "Say what each step mostly uses: `tokens` (reading, proving, writing, checking by hand), `cpu` (a search, enumeration "
@@ -80,7 +86,7 @@ AUTOPILOT_NUDGE = (
     "that needs the director goes to the inbox instead. Record started sessions under the question's Tasks as usual. If "
     "nothing should be queued, reply `STATUS: idle`; and if that leaves the plans' room unused and no direction proposal "
     "is already waiting in the inbox, first put the 2 or 3 best next directions there for the director (ranked; for each: "
-    "novelty with its dated literature check, significance, tractability, literature coverage, formalization difficulty "
+    "novelty with its dated literature check, significance, tractability, literature coverage{fd} "
     "and expected cost), so the lab doesn't sit idle waiting to be asked.\n\n"
     "In the queue now:\n{queue}\n\n"
     "Usage pace (each weekly plan spread evenly, about 14% a day): {pace}")
@@ -107,17 +113,25 @@ RESOLUTIONS = {"done": "done", "failed": "failed", "blocked": "blocked", "supers
 EVIDENCE_RE = re.compile(r"\b[0-9a-f]{7,40}\b|/|\\|\.\w{1,6}\b")  # a commit, a branch or a path, a file name
 MAX_AHEAD = 4  # waiting steps per direction the steward may queue
 MAX_RESUMES = 2  # times Spider Lab resumes an interrupted step by itself before the steward re-plans it
+MAX_START_FAILS = 6  # times a step's session may fail to start at all (no thread opened) before the steward re-plans it
+# Defaults of the provider start-trouble hold (see Manager._start_failed); config `start_trouble` overrides them (Limits)
+START_FAILS, START_WINDOW, START_HOLD, RESTART_GAP = 2, 15 * 60, 10 * 60, 30 * 60
 QUIET_REVIEW = 20 * 60  # a started step's session idle this long without handing back is handed back anyway
 STALL = 90 * 60  # a running step with no activity this long is flagged stalled
 STATUS_RE = re.compile(r"STATUS:\s*\**\s*(continuing|blocked|done)", re.I)
 IDLE_RE = re.compile(r"STATUS:\s*\**\s*idle", re.I)
-DISK_NEED = 20  # GB free on this PC's disk below which no step starts (each step gets its own worktree)
+DISK_NEED = 20  # GB free on this PC's disk below which no step starts (each step gets its own worktree); config gates.disk_gb
 MAX_FILES, MAX_UPLOAD = 10, 50 * 1024 * 1024  # attachments a message, bytes a file
 ACTIVE_PRIOS = ("primary", "secondary", "active")
 PROVIDER_NAME = {"claude": "Claude", "codex": "ChatGPT"}
 # What a queued step mostly uses: model tokens, this PC's CPU (a search or computation an agent sets running), or both.
 LOADS = {"tokens": "tokens", "cpu": "CPU", "both": "tokens + CPU"}
-CPU_NEED = 2  # free cores a CPU-heavy step waits for
+# A steward's estimate of a step's difficulty, given when it queues the step (before any outcome), for the research
+# records (mc/improve.py); optional.
+DIFFICULTY = ("routine", "standard", "hard")
+# Why the director stepped in, optionally, on a message or a queue action: kept with the research record.
+REASONS = ("correction", "redirect", "scope", "priority", "resources", "other")
+CPU_NEED = 2  # free cores a CPU-heavy step waits for; config gates.free_cores
 
 
 def _size(n: int) -> str:
@@ -129,12 +143,12 @@ def _clock(t: float) -> str:
     return time.strftime("%I:%M %p", time.localtime(t)).lstrip("0")
 
 
-def _check_title(name: str, qid: str, focus: str) -> str:
+def _check_title(name: str, qid: str, focus: str, same_family: bool = False) -> str:
     """A check's session title names what it checks, so three audits of one question never look like duplicates:
-    the claims its focus names (C2, C3), or the start of the focus."""
+    the claims its focus names (C2, C3), or the start of the focus; and a same-family check says so."""
     claims = list(dict.fromkeys(re.findall(r"\bC\d+\b", focus or "")))
     tail = " ".join(claims) if claims else " ".join((focus or "").split()[:6])
-    return f"{name}: {qid}" + (f" · {tail}" if tail else "")
+    return f"{name}: {qid}" + (f" · {SAME_FAMILY}" if same_family else "") + (f" · {tail}" if tail else "")
 
 
 def verdict_of(report: str) -> str:
@@ -162,7 +176,7 @@ They run AI researchers on this lab's problems and cannot follow every conversat
 is to keep them in command of the research: an accurate, readable registry in `{path}/` on the `{branch}` branch of this
 repository (what each question is, why it matters, where it stands, what is established and what is not), a weekly
 briefing, and the decisions only they can make. The aim is that the director understands the whole lab in five to
-fifteen minutes a day, directs it with good judgement, and learns the mathematics over time.
+fifteen minutes a day, directs it with good judgement, and {learn} over time.
 
 As chief of staff you also watch the lab as a whole: duplicated work, stalled investigations, competing priorities,
 directions that could be consolidated, and whether the current directions still look promising. You recommend; you
@@ -175,8 +189,7 @@ How you work:
   handoffs, protocols, manuscripts, reviews and verification scripts. Never change anything outside `{path}/`, and
   never commit to any other branch.
 {workflow}
-- Write each explanation honestly for its level: plain English for an educated non-mathematician, graduate level for a
-  mathematics graduate outside the field, technical for a specialist. Put every technical term in the glossary and
+- Write each explanation honestly for its level: plain English for {lay}, graduate level for {grad}, technical for a specialist. Put every technical term in the glossary and
   list it in the question's `terms`.
 - Integrity: link every status and claim to its evidence (a path in this repository, a commit, or a source URL). Say
   what agents report versus what was independently checked. Never mark a result `verified` without `verified_by` and a
@@ -185,7 +198,8 @@ How you work:
   and mark it `ready`; never publish, post or write to anyone yourself: the director publishes from the Lab page.
   Spider Lab starts the lab's queued steps in the director's order, within the daily limits and each plan's
   weekly pace. You keep each primary and secondary direction's next steps in that queue (Spider Lab's `queue_task`
-  / `queue_check`), a few steps ahead, and record what started under the question's Tasks; Spider Lab tells you
+  / `queue_check`), a few steps ahead, and record what started under the question's Tasks. A step can name a model
+  (`model`, e.g. Astra for a proof consult) when the plan calls for one; Spider Lab tells you
   when a queued step hands back, so no wake-up rules to watch them. Close each handed-back step with `resolve_step`
   (done with its evidence, failed with the negative result kept, blocked on what, or superseded): a step an agent
   stopped on isn't done until you say so. Never queue work the plan doesn't name;
@@ -344,6 +358,13 @@ LAB_CHECK["proof"], LAB_CHECK["trace"] = LAB_CHECK["audit"], LAB_CHECK["reproduc
 CHECK_NAMES = {"derivation": "Blind derivation", "audit": "Adversarial audit", "reproduction": "Evidence reproduction",
                "formalization": "Formalization", "statement": "Statement audit"}
 CHECK_KIND = {v: k for k, v in CHECK_NAMES.items()}  # a check session's kind, from its title
+# With only one model family set up, an independent check runs on the same family as the work it checks. It still runs
+# (both subscriptions are recommended, neither is required) and says so everywhere: in its title, its brief, its
+# recorded verdict and the publication dialog. With both families set up nothing changes.
+SAME_FAMILY = "same-family audit (only one provider configured)"
+SAME_FAMILY_NOTE = ("Spider Lab note: this is a " + SAME_FAMILY + ". The work you check was produced by the same model "
+                    "family as you, so this is not the cross-family check the lab gets when both providers are set up. Check "
+                    "exactly as rigorously as always; Spider Lab records the verdict as a same-family audit.")
 TUTOR = """\
 You are the director's tutor for {lab}. The director has a mathematics degree but is not a specialist in this lab's
 areas, and wants to understand the research they direct rather than outsource that understanding. Each time they ask,
@@ -374,6 +395,38 @@ STEWARD_DAILY = ("Weekly lab update ({{date}}). Bring `{path}/` up to date with 
                  "and the decisions for the director.")
 
 
+# The steward's wording follows the lab's discipline (`lab.discipline`, set at onboarding). A lab that names none
+# (math and TCG) reads exactly as before: mathematics.
+FORMAL_NOTE = ("A `formalization` check formalizes claims in the repository's pinned Lean 4 + Mathlib project (lean/); Mission "
+               "Control's kernel check, not the agent, decides its verdict. Follow each one with a `statement` audit (after it), "
+               "which runs on the other model family and checks that the Lean statements say exactly what the claims say. A claim is "
+               "`formalized` only when both are confirmed for it.\n")
+ONBOARD_BOOTSTRAP = ("This lab was just created by the director in Spider Lab. Their charter for it (identity, initial "
+                     "directions, methodology, evidence requirements and publication criteria) is the project overview "
+                     "above: build LAB.md from it (name, discipline, objective, stages exactly as given; the evidence "
+                     "requirements and publication criteria as the lab's binding rules in its overview). If the repository "
+                     "already holds research, inspect it first and register what is there; never change it. Then put your "
+                     "proposed initial research plan in the inbox as one decision for the director: the directions (which "
+                     "primary, which secondary), each one's first milestones, and the first steps you would queue, with your "
+                     "reasons. Queue nothing and start nothing until the director approves it; autonomous operation stays off "
+                     "until they turn it on.")
+
+
+def discipline_words(discipline: str | None) -> dict:
+    """The steward's wording for a discipline: `learn`, `lay` and `grad` (STEWARD's placeholders)."""
+    d = str(discipline or "").strip()
+    if not d or d.lower() in ("math", "maths", "mathematics"):
+        return {"learn": "learns the mathematics", "lay": "an educated non-mathematician",
+                "grad": "a\n  mathematics graduate outside the field"}  # the line break as the template always had it
+    return {"learn": f"learns {d}", "lay": f"an educated reader outside {d}", "grad": "a graduate in a neighbouring field"}
+
+
+def method_words(methods: list[str]) -> dict:
+    """The autopilot brief's check modes and Lean note, for a lab's verification methods (every mode: as before)."""
+    formal = "formalization" in methods
+    return {"modes": "|".join(methods), "formal": FORMAL_NOTE if formal else "", "fd": ", formalization difficulty" if formal else ""}
+
+
 class Hub:
     """Fan-out of live events to every connected dashboard (server-sent events)."""
 
@@ -400,15 +453,30 @@ class Blocked(Exception):
     """The provider must not take another turn right now (a plan limit, or credits would be spent)."""
 
 
+def _queue_locked(fn):
+    """Queue edits read, change and rewrite the whole queue, from the event loop and from the worker threads the
+    stewards' tools run in: one at a time, or one edit can silently overwrite another (2026-11-28 review). Only for
+    synchronous code: never hold it across an await."""
+    @functools.wraps(fn)
+    def locked(self, *a, **k):
+        with self._qlock:
+            return fn(self, *a, **k)
+    return locked
+
+
 class Manager:
     def __init__(self, cfg: Config, db: DB, hub: Hub, projects, monitor):
         self.cfg, self.db, self.hub, self.projects, self.monitor = cfg, db, hub, projects, monitor
+        self.notifier = None  # set by build(): pushes decisions, discoveries and issues to the director's phone
         self.providers: dict = {}
         # follow-ups typed while a session was busy, kept in the database so a restart doesn't drop them (flush_queues)
         self.queues: dict[str, list[dict]] = db.get_state("msg_queue", {}) or {}
         self.pending: dict[str, asyncio.Future] = {}
         self._tasks: set = set()
         self._starting: set[str] = set()  # queued steps being launched right now: a second start is refused
+        self._qlock = threading.RLock()  # queue edits, one at a time (see _queue_locked)
+        self._start_fails: dict[str, list[float]] = {}  # provider -> recent sessions that never started (_start_failed)
+        self._restarted: dict[str, float] = {}  # provider -> when its connection was last restarted for that
         self._feeding: set[str] = set()   # reviewers being sent an update right now
         monitor.manager = self
 
@@ -422,6 +490,71 @@ class Manager:
             raise ValueError(f"unknown provider {name}")
         return p
 
+    def providers_on(self) -> list[str]:
+        """The model providers this installation runs sessions on: enabled in config and installed, and for Codex not
+        refused at sign-in (no account, or not the ChatGPT plan). Both are recommended (a second family gives independent
+        cross-checks and spreads the load); either one works. A provider that is set up but briefly failing still counts:
+        the start-trouble hold handles that, as before."""
+        on = []
+        for name in ("codex", "claude"):
+            p = self.providers.get(name)
+            with contextlib.suppress(Exception):
+                if p is not None and p.status().get("ok"):
+                    on.append(name)
+        return on
+
+    def default_provider(self, prefer: str) -> tuple[str, str]:
+        """A default provider resolved against the ones set up here: `prefer` when it is (or when neither is: its start
+        then says why), else the one that is, with a note saying so."""
+        on = self.providers_on()
+        if prefer in on or not on:
+            return prefer, ""
+        return on[0], (f"{PROVIDER_NAME.get(prefer, prefer)} isn't set up on this installation, so this runs on "
+                       f"{PROVIDER_NAME.get(on[0], on[0])} instead")
+
+    def model_family(self, model: str | None) -> str | None:
+        """The provider a model name belongs to (None when it's unknown or empty)."""
+        m = str(model or "").strip()
+        if not m:
+            return None
+        if m in self.models("claude") or m.startswith("claude") or m in ("opus", "sonnet", "haiku", "default"):
+            return "claude"
+        if m in self.models("codex") or m.startswith("gpt"):
+            return "codex"
+        return None
+
+    def step_runner(self, pid: str, kind: str, qid: str, mode: str = "audit", provider: str | None = None,
+                    model: str | None = None) -> dict:
+        """Who runs a step, decided in one place for the queue (launch_block) and the launch (lab_investigate,
+        lab_check). First the provider and model the step names, else its default: a task on Codex; a check by the
+        configured checker (the lab's own, else the platform's `lab_checks`: Fable for audits and derivations), a
+        formalization on Codex; a statement audit always by the other family from the formalizer. Then against the
+        providers set up here: a default whose provider isn't set up runs on the one that is, with a `note` for its
+        history; a model the step names on a provider that isn't set up holds the step (`held`, the reason). With only
+        one family set up, an independent check is a `same_family` audit. With both set up this changes nothing."""
+        named = str(model or "").strip() or None
+        if kind == "task":
+            prov, model = provider or "codex", named
+        else:
+            d = self.lab_checks(pid, mode)
+            prov = provider or d.get("provider") or ("codex" if mode == "formalization" else "claude")
+            model = named or ((d.get("model") or None) if not provider else None)
+            if mode == "statement" and (f := self._formalizer(pid, qid)) and prov == f:  # always by the other family
+                prov, model, named = ("claude" if f == "codex" else "codex"), None, None
+        out = {"provider": prov, "model": model, "note": "", "same_family": False, "held": None}
+        on, name = self.providers_on(), PROVIDER_NAME.get(prov, prov)
+        if not on:
+            out["held"] = "no model provider is set up on this installation: set up Claude or Codex (python -m mc doctor)"
+        elif prov not in on:
+            other = PROVIDER_NAME.get(on[0], on[0])
+            if named:
+                out["held"] = (f"it names {named}, a {name} model, and {name} isn't set up on this installation: set {name} "
+                               f"up, or change the step to run on {other}")
+            else:
+                out.update(provider=on[0], model=None, note=f"{name} isn't set up on this installation, so it runs on {other} instead")
+        out["same_family"] = kind == "check" and mode != "formalization" and len(on) == 1
+        return out
+
     # ---- recording and streaming ------------------------------------------------------------
     def emit(self, sid: str, kind: str, data: dict, store: bool = True) -> dict:
         if store:
@@ -433,7 +566,21 @@ class Manager:
         else:
             e = {"id": None, "session": sid, "ts": time.time(), "kind": kind, "data": data}
         self.hub.publish({"type": "event", "event": e})
+        if kind == "error" and store and self.notifier and self._error_is_actionable(sid):
+            with contextlib.suppress(Exception):  # a push that can't queue never stops the session's own record
+                self.notifier.session_error(self.db.session(sid) or {"id": sid})
         return e
+
+    def _error_is_actionable(self, sid: str) -> bool:
+        """Whether a session's error is worth a push to the director's phone. Not for a session that runs a queued step:
+        Spider Lab resumes or requeues those by itself and hands repeated failures to the steward, and a provider that
+        can't start sessions sends its own push (_start_failed). That's routine research failure, not a call to act
+        (2026-11-29: the Codex freeze would have sent one push per failed start, overnight). Stewards, the advisor and the
+        director's own chats still push."""
+        s = self.db.session(sid) or {}
+        if s.get("relation") in ("investigation", "verify") and str(s.get("target") or "").startswith("lab:"):
+            return not any(sid in [i.get("session"), *(i.get("sessions") or [])] for i in self.db.get_state("work_queue", []))
+        return True
 
     def set_status(self, sid: str, status: str, note: str | None = None, **fields):
         self.db.update_session(sid, status=status, **fields)
@@ -543,13 +690,88 @@ class Manager:
             if s["provider"] != "manual":
                 cwd, branch = await asyncio.to_thread(self.projects.prepare_cwd, s["project"], s["repo"], sid, base)
                 self.update(sid, cwd=str(cwd), branch=branch)
+                if s.get("repo"):  # the exact commit this attempt starts from (research records, capture 4)
+                    head = await asyncio.to_thread(lambda: git(cwd, "rev-parse", "HEAD", check=False, timeout=30).stdout.strip())
+                    if head:
+                        self.emit(sid, "system", {"text": f"Working tree at {head[:12]} ({branch}).", "start_commit": head})
             await self.provider(s["provider"]).start(self.db.session(sid), prompt)
+            self._start_fails.pop(s["provider"], None)  # it started: the provider is healthy
         except Blocked as e:
             self.set_status(sid, "idle", f"Not started: {e}")
         except Exception as e:  # noqa: BLE001 - the dashboard shows why
             traceback.print_exc()
-            self.emit(sid, "error", {"text": str(e)})
+            self.emit(sid, "error", {"text": str(e) or f"{type(e).__name__} while starting"})
             self.set_status(sid, "error")
+            if not (self.db.session(sid) or {}).get("ref"):  # the provider never even opened a thread for it
+                self._start_failed(s["provider"], str(e) or type(e).__name__)
+
+    # ---- a provider that can't start sessions ------------------------------------------------------
+    # 2026-11-28 23:00-23:35: Codex stopped starting sessions. The queue kept launching, each failure cost the step one of
+    # its two resumes, and the steps ended blocked. Now failed starts are counted per provider. After START_FAILS of them
+    # in START_WINDOW, launches on it wait START_HOLD after the last one, its connection is restarted (at most once every
+    # RESTART_GAP), and the director's phone hears about it. A start that never opened a thread doesn't count against
+    # the step's resumes (reconcile).
+    def _trouble(self) -> tuple[int, float, float, float]:
+        """The start-trouble hold's settings: config `start_trouble` (fails, window_minutes, hold_minutes,
+        restart_gap_minutes; the Limits panel), else START_FAILS, START_WINDOW, START_HOLD, RESTART_GAP."""
+        c = self.cfg.get("start_trouble") or {}
+        return (int(c.get("fails") or START_FAILS), 60 * float(c.get("window_minutes") or START_WINDOW / 60),
+                60 * float(c.get("hold_minutes") or START_HOLD / 60), 60 * float(c.get("restart_gap_minutes") or RESTART_GAP / 60))
+
+    def gate_value(self, key: str) -> float:
+        """A launch gate: `disk_gb` (GB free below which no step starts) or `free_cores` (free cores a CPU-heavy step waits
+        for), from config `gates`, else DISK_NEED and CPU_NEED."""
+        default = {"disk_gb": DISK_NEED, "free_cores": CPU_NEED}[key]
+        v = (self.cfg.get("gates") or {}).get(key)
+        return float(default if v is None else v)
+
+    def _start_failed(self, provider: str, why: str):
+        now = time.time()
+        n_fails, window, hold, gap = self._trouble()
+        fails = [t for t in self._start_fails.get(provider, []) if now - t < window] + [now]
+        self._start_fails[provider] = fails
+        if len(fails) < n_fails or now - self._restarted.get(provider, 0) < gap:
+            return
+        p = self.providers.get(provider)
+        if not hasattr(p, "restart"):
+            return
+        self._restarted[provider] = now
+        name = PROVIDER_NAME.get(provider, provider)
+        self._spawn(p.restart(f"{len(fails)} sessions in a row couldn't start: {why[:120]}"))
+        if self.notifier:
+            with contextlib.suppress(Exception):
+                self.notifier.add("issue", f"{name} wasn't starting sessions ({len(fails)} failed starts): Spider Lab "
+                                  f"restarted its {name} connection and holds new steps on it for {int(hold // 60)} minutes",
+                                  "/#view=usage", key=f"start-trouble:{provider}:{int(now // 3600)}")
+
+    def start_trouble(self, provider: str) -> str | None:
+        """Why new steps on a provider wait right now, if its sessions have been failing to start."""
+        n_fails, window, hold, _ = self._trouble()
+        fails = [t for t in self._start_fails.get(provider, []) if time.time() - t < window]
+        if len(fails) >= n_fails and time.time() - fails[-1] < hold:
+            return (f"{PROVIDER_NAME.get(provider, provider)} sessions failed to start {len(fails)} times since "
+                    f"{_clock(fails[0])}: Spider Lab restarted its connection and tries again at {_clock(fails[-1] + hold)}")
+        return None
+
+    # ---- per-lab settings (mc/manage.py writes them; each falls back to the platform setting) ---------------------
+    def lab_conf(self, pid: str | None) -> dict:
+        return ((self.cfg.projects.get(pid or "") or {}).get("lab") or {}) if pid else {}
+
+    def lab_paused(self, pid: str | None) -> bool:
+        """The director paused this lab (or archived it): nothing automatic runs for it: no dispatch, no steward
+        nudges or wake-ups, no nudges to its research sessions. A lab created in Spider Lab starts paused."""
+        c = self.lab_conf(pid)
+        return bool(c.get("paused") or c.get("archived"))
+
+    def lab_methods(self, pid: str | None) -> list[str]:
+        """The verification modes this lab uses (config `lab.methods`); every mode when it names none (math and TCG)."""
+        m = self.lab_conf(pid).get("methods")
+        return [x for x in CHECK_NAMES if x in m] if isinstance(m, list) and m else list(CHECK_NAMES)
+
+    def lab_checks(self, pid: str | None, mode: str) -> dict:
+        """Who checks by default in a mode: the lab's own choice (`lab.checks`), else the platform's `lab_checks`."""
+        own = (self.lab_conf(pid).get("checks") or {}).get(mode)
+        return own or (self.cfg.get("lab_checks") or {}).get(mode) or {}
 
     async def adopt(self, ref: str, project: str | None = None, title: str | None = None, mode: str | None = None,
                     keep: int = 400) -> dict:
@@ -583,7 +805,7 @@ class Manager:
         self.update(sid, last=last[:240])
         return self.db.session(sid)
 
-    async def send(self, sid: str, text: str, via: dict | None = None, files: list | None = None) -> dict:
+    async def send(self, sid: str, text: str, via: dict | None = None, files: list | None = None, reason: str | None = None) -> dict:
         """A message to a session; `files` are paths the director uploaded for it (upload_dir), listed for the agent to
         read with its own tools. The page shows them as attachments, the agent gets their paths."""
         s = self._get(sid)
@@ -595,12 +817,17 @@ class Manager:
             full += ("\n\n" if full else "") + ("The director attached " + ("a file" if len(att) == 1 else f"{len(att)} files")
                      + ", saved on this computer; open them with your file tools (images and PDFs included):\n"
                      + "\n".join(f"- {a['path']} ({_size(a['size'])})" for a in att))
-        shown = {"text": text.strip(), "via": via, **({"files": att} if att else {})}
+        if reason and reason not in REASONS:
+            raise ValueError(f"a reason is one of {', '.join(REASONS)}")
+        shown = {"text": text.strip(), "via": via, **({"files": att} if att else {}), **({"reason": reason} if reason and not via else {})}
         p = self.provider(s["provider"])
-        if s["status"] in ("paused", "starting") or (s["status"] in LIVE and not p.can_steer):
+        held = bool(via) and self.draining()  # Spider Lab's own hand-offs, nudges and wake-ups wait out a deploy's drain
+        if held or s["status"] in ("paused", "starting") or (s["status"] in LIVE and not p.can_steer):
             self.queues.setdefault(sid, []).append({"text": full, "via": via, "ts": time.time()})
             self._save_msgs()
             self.emit(sid, "user", {**shown, "queued": True})
+            if held:
+                self.emit(sid, "system", {"text": "Held for an update: Spider Lab restarts shortly and sends this then."})
             return {"queued": True}
         self.monitor.check(s["provider"])
         self.emit(sid, "user", shown)
@@ -661,6 +888,8 @@ class Manager:
         q = self.queues.get(s["id"])
         if not q:
             return False
+        if q[0].get("via") and self.draining():
+            return True  # Spider Lab's own message: it waits out the deploy's drain (flush_queues sends it after the restart)
         try:
             self.monitor.check(s["provider"])
         except Blocked as e:
@@ -838,14 +1067,25 @@ class Manager:
         return next((x for x in self.db.sessions() if x["relation"] == "steward" and x["project"] == pid
                      and (not live or x["status"] != "ended")), None)
 
-    async def publish(self, pid: str, labs, slug: str, authors_ok: bool) -> dict:
-        """The director publishes a ready result to the public repository (config `publish`: `repo` on GitHub, or `url`,
-        and `branch`): its public text, claims and files go to `<lab>/<date>-<slug>/` in one commit, pushed. Only ever
-        from the director's click, with the gate checked again here; the steward is told to record the link."""
-        pc = self.cfg.get("publish") or {}
+    def publish_conf(self, pid: str) -> dict:
+        """Where a lab's results go public: its own `lab.publish` (`repo` on GitHub, or `url`, and `branch`; its
+        settings), else the platform's `publish`."""
+        return self.lab_conf(pid).get("publish") or self.cfg.get("publish") or {}
+
+    def _publish_work(self, pid: str, pc: dict) -> Path:
+        """The local clone of a publication destination (one per destination; the platform's keeps its old name)."""
+        own = bool(self.lab_conf(pid).get("publish"))
+        name = str(pc["repo"]).replace("/", "-") if pc.get("repo") else (f"public-{pid}" if own else "public")
+        return self.cfg.path("publish") / name
+
+    async def publish(self, pid: str, labs, slug: str, authors_ok: bool, manifest: str | None = None) -> dict:
+        """The director publishes a ready result to the lab's public repository (publish_conf): its public text, claims
+        and files go to `<lab>/<date>-<slug>/` in one commit, pushed. Only ever from the director's click, with the gate
+        checked again here; the steward is told to record the link."""
+        pc = self.publish_conf(pid)
         url = pc.get("url") or (f"https://github.com/{pc['repo']}.git" if pc.get("repo") else "")
         if not url:
-            raise ValueError("no public repository yet: set `publish.repo` in Spider Lab's config")
+            raise ValueError("no public repository yet: set one in the lab's settings, or `publish.repo` in Spider Lab's config")
         if not authors_ok:
             raise ValueError("confirm that the authors have been told, or that it isn't needed")
         d = await asyncio.to_thread(labs.read, pid)
@@ -854,11 +1094,15 @@ class Manager:
             raise ValueError(f"no publication `{slug}` in the registry")
         if pub["gate"]:
             raise ValueError("not ready to publish: " + "; ".join(pub["gate"]))
-        if pc.get("repo") and any(str(pc["repo"]).lower() in str(r.get("url", "")).lower() for r in self.cfg.repos.values()):
+        if manifest is not None and manifest != pub.get("manifest"):
+            raise ValueError("what would go public changed since the dialog showed it: reopen it and read it again")
+        private = [str(x) for x in ((d.get("lab") or {}).get("private") or [])]
+        if ((pc.get("repo") and any(str(pc["repo"]).lower() in str(r.get("url", "")).lower() for r in self.cfg.repos.values()))
+                or any(_same_url(url, r.get("url")) for r in self.cfg.repos.values())):
             raise ValueError("the publication repository is one of the labs' research repositories: refusing to publish into it")
         s, branch, date = d["spec"], pc.get("branch", "main"), time.strftime("%Y-%m-%d")
         name, folder = (d.get("lab") or {}).get("name", pid), f"{pid}/{date}-{slug}"
-        work, clone = self.cfg.path("publish") / str(pc.get("repo") or "public").replace("/", "-"), self.cfg.dir / "repos" / s["repo"]
+        work, clone = self._publish_work(pid, pc), self.cfg.dir / "repos" / s["repo"]
 
         def run():
             if not (work / ".git").exists():
@@ -866,6 +1110,10 @@ class Manager:
             git(work, "fetch", "-q", "origin")
             have = git(work, "rev-parse", "--verify", "--quiet", f"origin/{branch}", check=False).returncode == 0
             git(work, "checkout", "-q", "-B", branch, *([f"origin/{branch}"] if have else []))
+            # every attempt starts from the public branch exactly: nothing a failed attempt left behind rides along
+            if have:
+                git(work, "reset", "-q", "--hard")
+            git(work, "clean", "-q", "-fdx")
             dest = work / folder
             dest.mkdir(parents=True, exist_ok=True)
             for f in pub.get("files") or []:  # exactly the blobs the gate and the leak scan read (labs.file_blobs)
@@ -874,11 +1122,16 @@ class Manager:
                 if data is None:
                     raise ValueError(f"{f} isn't the file the checks passed: refresh the lab and publish again")
                 (dest / Path(str(f)).name).write_bytes(data)
-            (dest / "README.md").write_text(public_readme(pub, name, date), encoding="utf-8")
+            readme = public_readme(pub, name, date)
+            line = f"- {date}: [{pub.get('title') or slug}]({folder}/) ({name})"
+            leaks = leak_scan(readme + "\n" + line, private)  # the rendered text, as it would go out
+            if leaks:
+                raise ValueError("the public README would leak: " + "; ".join(leaks))
+            (dest / "README.md").write_text(readme, encoding="utf-8")
             index = work / "README.md"
             head = index.read_text(encoding="utf-8") if index.exists() else "# Research notes\n\nResults from our labs, each with how it was checked.\n"
-            index.write_text(head.rstrip() + f"\n- {date}: [{pub.get('title') or slug}]({folder}/) ({name})\n", encoding="utf-8")
-            commit(work, f"Publish: {pub.get('title') or slug}")
+            index.write_text(head.rstrip() + f"\n{line}\n", encoding="utf-8")
+            commit_paths(work, [folder, "README.md"], f"Publish: {pub.get('title') or slug}")
             git(work, "push", "-q", "origin", f"HEAD:{branch}")
         await asyncio.to_thread(run)
         link = f"https://github.com/{pc['repo']}/tree/{branch}/{folder}" if pc.get("repo") else f"{url}#{folder}"
@@ -891,17 +1144,19 @@ class Manager:
     async def withdraw(self, pid: str, labs, slug: str) -> dict:
         """Take a published result down: its folder leaves the public repository in one commit (git history keeps the old
         version; scrubbing that is a separate, manual step), and the steward is told to record the withdrawal."""
-        pc = self.cfg.get("publish") or {}
+        pc = self.publish_conf(pid)
         url = pc.get("url") or (f"https://github.com/{pc['repo']}.git" if pc.get("repo") else "")
         if not url:
             raise ValueError("no public repository is configured")
-        branch, work = pc.get("branch", "main"), self.cfg.path("publish") / str(pc.get("repo") or "public").replace("/", "-")
+        branch, work = pc.get("branch", "main"), self._publish_work(pid, pc)
 
         def run():
             if not (work / ".git").exists():
                 git(work.parent, "clone", "-q", url, str(work))
             git(work, "fetch", "-q", "origin")
             git(work, "checkout", "-q", "-B", branch, f"origin/{branch}")
+            git(work, "reset", "-q", "--hard")
+            git(work, "clean", "-q", "-fdx")
             gone = [p for p in (work / pid).glob(f"*-{slug}") if p.is_dir()] if (work / pid).is_dir() else []
             if not gone:
                 raise ValueError(f"`{slug}` isn't in the public repository")
@@ -911,7 +1166,7 @@ class Manager:
             if index.exists():
                 index.write_text("".join(x for x in index.read_text(encoding="utf-8").splitlines(True)
                                          if not any(f"({g.relative_to(work).as_posix()}/)" in x for g in gone)), encoding="utf-8")
-            commit(work, f"Withdraw: {slug}")
+            commit_paths(work, [g.relative_to(work).as_posix() for g in gone] + ["README.md"], f"Withdraw: {slug}")
             git(work, "push", "-q", "origin", f"HEAD:{branch}")
             return [g.relative_to(work).as_posix() for g in gone]
         folders = await asyncio.to_thread(run)
@@ -921,7 +1176,38 @@ class Manager:
                                             f"Record `status: withdrawn` in {s.get('path', 'lab')}/publications/{slug}.md with today's date and keep the record."))
         return {"withdrawn": folders}
 
-    async def start_steward(self, pid: str, labs, provider: str = "claude", model: str | None = None) -> dict:
+    # ---- the director's advisor (mc/advisor.py) -------------------------------------------------
+    def advisor_sessions(self) -> list[dict]:
+        return [s for s in self.db.sessions(include_archived=True) if s.get("relation") == "advisor"]
+
+    async def ask_advisor(self, text: str, session: str | None = None, new: bool = False) -> dict:
+        """The director's message to his advisor, from his browser only (web.py): it goes to the conversation he has
+        open, or starts a new one (Claude, `advisor.model` in config, default opus). Marked as his, which is what lets
+        the advisor relay his words (advisor.director_last); a message from anywhere else can't."""
+        if not text.strip():
+            raise ValueError("write a question first")
+        via = {"director": True}
+        s = self.db.session(session) if session and not new else None
+        if s and s.get("relation") != "advisor":
+            raise ValueError("that isn't an advisor conversation")
+        if s and s["status"] != "ended":
+            await self.send(s["id"], text, via=via)
+            return self.db.session(s["id"])
+        # Claude by default (`advisor.provider` can name either); when only Codex is set up, a read-only Codex thread with
+        # the advisor's tools as dynamic tools (providers/codex.py). The relay rule is the same on both.
+        adv = self.cfg.get("advisor") or {}
+        want = adv.get("provider") if adv.get("provider") in ("claude", "codex") else "claude"
+        provider, note = self.default_provider(want)
+        model = adv.get("model") or ("opus" if provider == "claude" else None)
+        if self.model_family(model) not in (None, provider):
+            model = None  # `advisor.model` names the other family's model: this one runs its own default
+        r = await self.create(provider, text, title="Advisor: " + _title(text), model=model, relation="advisor",
+                              via=via, mode="default" if provider == "claude" else "read-only")
+        if note:
+            self.emit(r["id"], "system", {"text": f"The advisor: {note} (read-only, the same tools).", "provider_note": note})
+        return r
+
+    async def start_steward(self, pid: str, labs, provider: str | None = None, model: str | None = None) -> dict:
         """Start the lab's steward: the agent that keeps the lab registry (see mc/labs.py) true to the
         repository, writes the weekly briefing, and files the director's decisions. One per lab."""
         s = labs.spec(pid)
@@ -930,10 +1216,16 @@ class Manager:
         if x := self.steward_of(pid):
             return {"session": x["id"], "existing": True}
         lab = labs.read(pid)
-        prompt = (STEWARD.format(format=LAB_FORMAT, workflow=steward_workflow(s), **s) + "\n\n"
-                  + (STEWARD_REFRESH if lab["available"] else STEWARD_BOOTSTRAP))
+        own = self.lab_conf(pid)
+        prompt = (STEWARD.format(format=LAB_FORMAT, workflow=steward_workflow(s), **discipline_words(own.get("discipline")), **s) + "\n\n"
+                  + (STEWARD_REFRESH if lab["available"] else STEWARD_BOOTSTRAP + ("\n\n" + ONBOARD_BOOTSTRAP if own.get("onboarded") else "")))
+        note = ""
+        if not provider:  # Claude by default, else the provider that is set up here
+            provider, note = self.default_provider("claude")
         r = await self.create(provider, prompt, project=pid, model=model, repo=s["repo"], title=f"Lab steward: {s['name']}",
                               relation="steward", mode="auto" if provider == "claude" else None)
+        if note:
+            self.emit(r["id"], "system", {"text": f"The steward: {note}.", "provider_note": note})
         self.add_wake(r["id"], STEWARD_DAILY.format(**s), every=10080, digest_project=pid)
         return {"session": r["id"]}
 
@@ -989,12 +1281,14 @@ class Manager:
         kind = {"proof": "audit", "trace": "reproduction"}.get(kind, kind)
         if kind not in CHECK_NAMES:
             raise ValueError("the check is a derivation, an audit, a reproduction, a formalization or a statement audit")
-        formalizer = self._formalizer(pid, qid) if kind == "statement" else None
-        if not provider:  # the configured checker for this mode (Fable for audits and derivations)
-            d = (self.cfg.get("lab_checks") or {}).get(kind) or {}
-            provider, model = d.get("provider") or ("codex" if kind == "formalization" else "claude"), model or d.get("model")
-        if formalizer and provider == formalizer:  # a statement audit is always by the other family
-            provider, model = ("claude" if formalizer == "codex" else "codex"), None
+        if kind not in self.lab_methods(pid):
+            raise ValueError(f"this lab doesn't use {CHECK_NAMES[kind].lower()} checks (its settings name its verification methods)")
+        # the configured checker for this mode (Fable for audits and derivations), the lab's own first; a statement audit
+        # always by the other family from the formalizer; resolved against the providers set up here (step_runner)
+        run = self.step_runner(pid, "check", qid, kind, provider, model)
+        if run["held"]:
+            raise ValueError(run["held"])
+        provider, model, same = run["provider"], run["model"], run["same_family"]
         claims = sec.get("Claims") or "(the registry lists no separate claims: use the statement)"
         gloss = {str(g.get("term")).lower(): g for g in lab.get("glossary") or []}
         defs = "\n".join(f"- {t}: {(gloss[str(t).lower()].get('sections') or {}).get('Definition', '')}" for t in q.get("terms") or []
@@ -1004,17 +1298,21 @@ class Manager:
                                         statement=sec.get("Statement") or "(not stated)", claims=claims, background=background,
                                         results="\n\n".join(x for x in (sec.get("Our results"), sec.get("Technical")) if x) or "(none recorded)",
                                         evidence=evidence)
+        if same:
+            prompt += "\n\n" + SAME_FAMILY_NOTE
         if focus.strip():
             prompt += f"\n\nThe director asks you to focus on: {focus.strip()}"
         # A derivation gets an empty workspace, not a copy of the repository where the manuscripts sit. (Still
         # honour-based: an agent could read other files on this machine; its brief says not to.)
         blind = kind == "derivation"
         r = await self.create(provider, prompt, project=pid, model=model, repo="" if blind else s["repo"], relation="verify",
-                              title=_check_title(CHECK_NAMES[kind], qid, focus), target=f"lab:{pid}:{qid}",
+                              title=_check_title(CHECK_NAMES[kind], qid, focus, same), target=f"lab:{pid}:{qid}",
                               base=None if blind else s["base"], mode="auto" if provider == "claude" else None)
-        return {"session": r["id"]}
+        if run["note"]:
+            self.emit(r["id"], "system", {"text": run["note"] + ".", "provider_note": run["note"]})
+        return {"session": r["id"], "runner": run}
 
-    async def lab_investigate(self, pid: str, labs, qid: str, provider: str = "codex", model: str | None = None,
+    async def lab_investigate(self, pid: str, labs, qid: str, provider: str | None = None, model: str | None = None,
                               task: str = "") -> dict:
         """Research work starts from a question: the session is linked to it and briefed from the registry, so
         the steward and the director see the work under the question it serves."""
@@ -1024,6 +1322,10 @@ class Manager:
         q = next((x for x in lab.get("questions") or [] if str(x.get("id")) == qid), None)
         if not q:
             raise ValueError(f"no question {qid} in the lab's registry")
+        run = self.step_runner(pid, "task", qid, "audit", provider, model)  # Codex by default, else what's set up here
+        if run["held"]:
+            raise ValueError(run["held"])
+        provider, model = run["provider"], run["model"]
         s, sec = labs.spec(pid), q.get("sections") or {}
         ev = q.get("evidence") or []
         brief = (f"This investigation belongs to {qid}, {q.get('title', '')}, in {s['name']}.\n\n"
@@ -1040,7 +1342,9 @@ class Manager:
         r = await self.create(provider, brief, project=pid, model=model, repo=s["repo"], title=f"{qid}: {_title(task)}"[:120],
                               relation="investigation", target=f"lab:{pid}:{qid}", base=s["base"],
                               mode="auto" if provider == "claude" else None)
-        return {"session": r["id"]}
+        if run["note"]:
+            self.emit(r["id"], "system", {"text": run["note"] + ".", "provider_note": run["note"]})
+        return {"session": r["id"], "runner": run}
 
     def _lean_lib(self, spec: dict) -> str:
         """The lab repository's Lean library, from `lean/lakefile.toml` on its base branch ("Lab" when there is none)."""
@@ -1057,21 +1361,66 @@ class Manager:
 
     def _lab_check_done(self, s: dict):
         """A lab check ended: hand its verdict and report to the lab's steward to record under the question. A
-        formalization's verdict is Spider Lab's kernel check of its worktree, not what the agent says."""
+        formalization's verdict is Spider Lab's kernel check of its worktree, not what the agent says.
+        A check whose turn ended while it waits on a job of its own (a background task, a one-time wake-up rule) hasn't
+        handed back: it does when that later turn ends, as an investigation does. On 2026-11-29 a Q-041 formalization
+        ran its own Lean coverage stages for hours, setting a wake-up and ending its turn each time: every turn end
+        started a clean-build kernel check (up to three tries) that competed with its own build, mostly ran out of
+        memory or time, and handed the steward a verdict: 18 checks and 15 hand-offs between 03:50 and 10:30."""
+        if s.get("bg") or any(not w.get("every") for w in s.get("wake") or []):
+            return  # waiting on its own job; a check that then goes quiet is caught by reconcile
         _, pid, qid = s["target"].split(":", 2)
         last = self.db.recent_events(s["id"], 0, 1, ("assistant",))
         report = (last[0]["data"].get("text") or "") if last else ""
         if CHECK_KIND.get(str(s.get("title") or "").split(":")[0]) == "formalization":
             self.update(s["id"], verdict="pending")
-            self.emit(s["id"], "system", {"text": "Spider Lab is kernel-checking this worktree's formalizations (clean build, #print axioms)."})
+            self.emit(s["id"], "system", {"text": f"{self.KERNEL_START} (clean build, #print axioms)."})
             self._spawn(self._formal_done(s, pid, qid, report))
             return
         self._record_check(s, pid, qid, verdict_of(report), report)
 
+    KERNEL_START = "Spider Lab is kernel-checking this worktree's formalizations"
+
+    def resume_kernel_checks(self) -> list[str]:
+        """Kernel checks a restart cut off. The check runs in the server's process, so a restart in its few minutes
+        (2026-11-28: a deploy 90 s in) left the formalization's verdict "pending" for good and its hand-back unsent.
+        At start-up, run each again: the verdict and the hand-back to the steward follow as usual."""
+        out = []
+        for s in self.db.sessions(include_archived=True):
+            if (s.get("verdict") != "pending" or s.get("relation") != "verify" or s.get("status") in LIVE or not s.get("target")
+                    or CHECK_KIND.get(str(s.get("title") or "").split(":")[0]) != "formalization"):
+                continue
+            tail = self.db.recent_events(s["id"], 0, 40, ("system", "verdict"))
+            started = [e for e in tail if e["kind"] == "system" and (e["data"].get("text") or "").startswith(self.KERNEL_START)]
+            if not started or any(e["kind"] == "verdict" and e["id"] > started[-1]["id"] for e in tail):
+                continue
+            _, pid, qid = s["target"].split(":", 2)
+            last = self.db.recent_events(s["id"], 0, 1, ("assistant",))
+            report = (last[0]["data"].get("text") or "") if last else ""
+            self.emit(s["id"], "system", {"text": "Spider Lab restarted during this kernel check: running it again."})
+            self._spawn(self._formal_done(s, pid, qid, report))
+            out.append(s["id"])
+        return out
+
+    KERNEL_RETRY = (240, 900)  # seconds before each retry of a kernel check that ran out of memory or time
+
     async def _formal_done(self, s: dict, pid: str, qid: str, report: str):
-        res = await asyncio.to_thread(self.kernel_check, s, pid)
-        verdict = "confirmed" if res["ok"] else "inconclusive" if not res["entries"] else "problems found"
-        self.emit(s["id"], "system", {"text": formal.summary(res), "formal": {k: res[k] for k in ("ok", "entries", "problems")}})
+        """Run the kernel check, one at a time across labs (each is a clean build that maps much of Mathlib into memory;
+        several at once ran the PC out of commit charge on 2026-11-28). A build that stops for want of memory or time
+        is retried, and if it still can't finish the verdict is inconclusive, never "problems found": it says nothing
+        about the proofs."""
+        if not hasattr(self, "_kernel_lock"):
+            self._kernel_lock = asyncio.Lock()
+        for wait in (0, *self.KERNEL_RETRY):
+            if wait:
+                self.emit(s["id"], "system", {"text": f"The kernel check ran out of memory or time; Spider Lab tries again in {wait // 60} min."})
+                await asyncio.sleep(wait)
+            async with self._kernel_lock:
+                res = await asyncio.to_thread(self.kernel_check, s, pid)
+            if not res.get("resource"):
+                break
+        verdict = ("confirmed" if res["ok"] else "inconclusive" if not res["entries"] or res.get("resource") else "problems found")
+        self.emit(s["id"], "system", {"text": formal.summary(res), "formal": {k: res.get(k) for k in ("ok", "entries", "problems", "commit", "dirty", "resource", "log_file")}})
         self._record_check(s, pid, qid, verdict, f"{report}\n\n--- Spider Lab's kernel check (this decides the verdict) ---\n"
                                                  f"{formal.summary(res)}")
 
@@ -1087,11 +1436,14 @@ class Manager:
             pinned[name] = r.stdout if r.returncode == 0 else b""
         if not s.get("cwd") or not Path(s["cwd"]).exists():
             return {"ok": False, "entries": [], "problems": ["the session has no worktree"], "log": ""}
-        return formal.check(self.cfg.dir, Path(s["cwd"]), pinned, only)
+        log = self.cfg.dir / "kernel-logs" / f"{s['id']}-{time.strftime('%Y%m%d-%H%M%S')}.log.gz"
+        return formal.check(self.cfg.dir, Path(s["cwd"]), pinned, only, log_file=log)
 
     def _record_check(self, s: dict, pid: str, qid: str, verdict: str, report: str):
         self.update(s["id"], verdict=verdict)
-        self.emit(s["id"], "verdict", {"text": f"{s['title']}: {verdict}.", "verdict": verdict, "verifier": s["id"]})
+        same = SAME_FAMILY in str(s.get("title") or "")
+        self.emit(s["id"], "verdict", {"text": f"{s['title']}: {verdict}.", "verdict": verdict, "verifier": s["id"],
+                                       **({"same_family": True} if same else {})})
         step = self._to_review(s["id"], f"handed back: {verdict}")
         st = self.steward_of(pid)
         if not st:
@@ -1109,9 +1461,14 @@ class Manager:
                                         f"{s['id']}{f', queued step {step}' if step else ''}. Verdict: {verdict}.{where} Record its report verbatim in "
                                         f"`lab/verifications/{qid}-{time.strftime('%Y-%m-%d')}-{s['id']}.md`, add an entry to {qid}'s "
                                         "Verification and History sections (who checked, what, how, the result), change the "
-                                        f"standing only if the evidence warrants it, and push. {QUEUE_AHEAD} Confirm in one line.\n\n"
+                                        f"standing only if the evidence warrants it, and push. {QUEUE_AHEAD} "
+                                        + (f"This was a {SAME_FAMILY}: say so in the verification file, the Verification entry and "
+                                           "the claim's verified_by, so nobody reads it as a cross-family check. "
+                                           if SAME_FAMILY in str(s.get("title") or "") else "")
+                                        + "Confirm in one line.\n\n"
                                         f"--- report ---\n{report}", via={"session": s["id"], "title": s["title"], "provider": s["provider"]})
 
+    @_queue_locked
     def _to_review(self, sid: str, note: str = "handed back") -> str | None:
         """A step's session handed back: the step awaits the steward's resolution (an agent stopping isn't the step being
         done). The step's id, or None when the session isn't a queued step's."""
@@ -1168,7 +1525,7 @@ class Manager:
         except Blocked as e:  # the steward's plan is blocked: its next check-in sees the finished session
             self.emit(s["id"], "system", {"text": f"Couldn't hand this back to the steward yet: {e}"})
 
-    async def lab_lesson(self, pid: str, labs, provider: str = "claude", model: str | None = None) -> dict:
+    async def lab_lesson(self, pid: str, labs, provider: str | None = None, model: str | None = None) -> dict:
         """Today's five-minute lesson from the lab's own learning path, in the lab's tutor session."""
         tutor = next((x for x in self.db.sessions() if x["relation"] == "tutor" and x["project"] == pid and x["status"] != "ended"), None)
         if tutor:
@@ -1184,6 +1541,7 @@ class Manager:
         terms = ", ".join(str(g.get("term")) for g in lab.get("glossary") or []) or "(none yet)"
         prompt = TUTOR.format(lab=s.get("name", pid), objective=(lab.get("lab") or {}).get("objective") or "(not set)",
                               questions=brief, terms=terms)
+        provider = provider or self.default_provider("claude")[0]
         r = await self.create(provider, prompt, project=pid, model=model, repo="", relation="tutor", title=f"Lessons: {s.get('name', pid)}",
                               mode="read-only" if provider == "codex" else None)
         return {"session": r["id"]}
@@ -1236,22 +1594,29 @@ class Manager:
     def pace(self) -> dict:
         """Each plan's weekly use against an even pace, 100/7 a day: `used` and the `target` the line has reached by now
         (percent of the week's allowance), `ahead` (used minus target, in points; negative is headroom), `daily`, and
-        `state`: under, on, over, or unknown when the plan doesn't report its weekly use."""
+        `state`: under, on, over, or unknown when the plan doesn't report its weekly use. A plan counts as over once it
+        is more than pace.ahead_allowed points ahead (a number, or one per plan, e.g. {"claude": 20}; default PACE_SLACK),
+        so the director can let a plan run ahead early in a week and dial it back later."""
         u, now, out = self.db.usage(), time.time(), {}
+        allowed = (self.cfg.get("pace") or {}).get("ahead_allowed")
 
-        def line(used: float, resets: float, mins: float) -> dict:
+        def line(used: float, resets: float, mins: float, prov: str) -> dict:
             length = mins * 60
             target = max(0.0, min(100.0, 100 * (now - (resets - length)) / length))
             ahead = used - target
+            room = float((allowed.get(prov) if isinstance(allowed, dict) else allowed) or PACE_SLACK)
             return {"used": round(used, 1), "target": round(target, 1), "ahead": round(ahead, 1), "daily": round(100 * 86400 / length, 1),
-                    "resets": resets, "state": "over" if ahead > PACE_SLACK else "under" if ahead < -PACE_SLACK else "on"}
+                    "resets": resets, "allowed": room, "state": "over" if ahead > room else "under" if ahead < -PACE_SLACK else "on"}
         info = (u.get("claude") or {}).get("info") or {}
-        if info.get("utilization") is not None and info.get("resets_at") and info.get("rate_limit_type") == "seven_day":
-            out["claude"] = line(100 * float(info["utilization"]), float(info["resets_at"]), 10080)
+        wk = (info.get("windows") or {}).get("seven_day") or {}
+        if wk.get("utilization") is None and info.get("rate_limit_type") == "seven_day":
+            wk = {"utilization": info.get("utilization"), "resets_at": info.get("resets_at")}
+        if wk.get("utilization") is not None and wk.get("resets_at"):
+            out["claude"] = line(100 * float(wk["utilization"]), float(wk["resets_at"]), 10080, "claude")
         else:
             out["claude"] = {"state": "unknown", "resets": info.get("resets_at")}
         week = next((w for w in (u.get("codex") or {}).get("windows") or [] if float(w.get("windowDurationMins") or 0) >= 7 * 1440 - 60), None)
-        out["codex"] = (line(float(week.get("usedPercent") or 0), float(week["resetsAt"]), float(week["windowDurationMins"]))
+        out["codex"] = (line(float(week.get("usedPercent") or 0), float(week["resetsAt"]), float(week["windowDurationMins"]), "codex")
                         if week and week.get("resetsAt") else {"state": "unknown"})
         return out
 
@@ -1262,7 +1627,7 @@ class Manager:
             if p["state"] == "unknown":
                 n = int((self.cfg.get('pace') or {}).get('unknown_daily', 1) or 0)
                 parts.append(f"{prov}: weekly use not reported, so at most {n} launch{'es' if n != 1 else ''} a day" if n
-                             else f"{prov}: weekly use not reported and no daily cap; launches stop once it reports 80% used")
+                             else f"{prov}: weekly use not reported and no daily cap; launches stop once it reports {self.hard_stop(prov):g}% used")
             else:
                 parts.append(f"{prov}: {p['used']}% used, the line is at {p['target']}%: " + (f"{p['ahead']} points ahead, no launches on it" if p['state'] == 'over'
                              else f"{-p['ahead']} points under, prefer it" if p['state'] == 'under' else "on pace"))
@@ -1288,12 +1653,50 @@ class Manager:
     def step(self, iid: str) -> dict | None:
         return next((i for i in self.db.get_state("work_queue", []) + self.db.get_state("work_archive", []) if i["id"] == iid), None)
 
+    def models(self, provider: str) -> list[str]:
+        """The models a step can name for a provider: Claude's configured list (without "default"), and the ones the Codex
+        account offers (its model/list, read when Codex starts; empty until then)."""
+        if provider == "claude":
+            return [m for m in self.cfg.provider("claude").get("models") or [] if m and m != "default"]
+        if provider == "codex":
+            return [m["id"] for m in getattr(self.providers.get("codex"), "models", None) or [] if not m.get("hidden")]
+        return []
+
+    def models_text(self) -> str:
+        """The models a steward can put on a step, for its brief."""
+        parts = [f"{PROVIDER_NAME.get(p, p)}: {', '.join(ms)}" for p in ("codex", "claude") if (ms := self.models(p))]
+        return "; ".join(parts) or "the providers haven't reported their models yet"
+
+    def _step_model(self, provider: str | None, model: str | None) -> tuple:
+        """A step's provider and model: a model alone picks its provider, and a model the provider doesn't offer is
+        refused with the list it does offer."""
+        model = str(model or "").strip() or None
+        if not model:
+            return (provider if provider in ("codex", "claude") else None), None
+        if provider not in ("codex", "claude"):
+            provider = ("claude" if model in self.models("claude") or model.startswith("claude") else
+                        "codex" if model in self.models("codex") or model.startswith("gpt") else None)
+            if not provider:
+                raise ValueError(f"no provider offers the model {model}: {self.models_text()}")
+        known = self.models(provider)
+        if known and model not in known:
+            raise ValueError(f"{PROVIDER_NAME.get(provider, provider)} doesn't offer {model}; it offers {', '.join(known)}")
+        return provider, model
+
+    @_queue_locked
     def queue_add(self, pid: str, labs, kind: str, qid: str, text: str, mode: str = "audit", provider: str | None = None,
                   by: str = "director", load: str = "tokens", after=None, decision: str = "", why: str = "",
-                  done_when: str = "", resumes: str | None = None) -> dict:
+                  done_when: str = "", resumes: str | None = None, model: str | None = None, pin: bool = False,
+                  difficulty: str | None = None) -> dict:
         """Add a step to the end of a lab's queue: a task (an investigation) or an independent check, for a primary or
-        secondary direction. It may wait on other steps (`after`) or on one of the director's open inbox items
-        (`decision`). The same step already open (waiting, running or handed back) isn't added twice."""
+        secondary direction, optionally on a named model (e.g. Astra for a proof consult; the model picks its provider).
+        It may wait on other steps (`after`) or on one of the director's open inbox items (`decision`). The same step
+        already open (waiting, running or handed back) isn't added twice. A running experiment (mc/improve.py) may put
+        it in an arm that changes its plan, unless it's `pin`ned (its plan matters) or the director's own."""
+        provider, model = self._step_model(provider, model)
+        difficulty = str(difficulty or "").strip().lower() or None
+        if difficulty and difficulty not in DIFFICULTY:
+            raise ValueError(f"difficulty is {', '.join(DIFFICULTY)} (your estimate before it starts), or left out")
         kind, text, mode = str(kind), str(text or "").strip()[:1500], {"proof": "audit", "trace": "reproduction"}.get(mode, mode)
         if kind not in ("task", "check"):
             raise ValueError("a step is a task or a check")
@@ -1301,6 +1704,12 @@ class Manager:
             raise ValueError("say what the task should do and what counts as done")
         if kind == "check" and mode not in CHECK_NAMES:
             raise ValueError("a check is a derivation, an audit, a reproduction, a formalization or a statement audit")
+        if kind == "check" and mode not in self.lab_methods(pid):
+            raise ValueError(f"this lab doesn't use {CHECK_NAMES[mode].lower()} checks (its verification methods: "
+                             f"{', '.join(CHECK_NAMES[m].lower() for m in self.lab_methods(pid))})")
+        if kind == "check" and mode == "statement" and model and (f := self._formalizer(pid, str(qid))) and provider == f:
+            raise ValueError(f"a statement audit runs on the other model family from the formalizer ({PROVIDER_NAME.get(f, f)}): "
+                             f"name a {PROVIDER_NAME.get('claude' if f == 'codex' else 'codex')} model, or none")
         d = labs.read(pid)
         q = next((x for x in d.get("questions") or [] if str(x.get("id")) == str(qid)), None)
         if not q:
@@ -1329,21 +1738,25 @@ class Manager:
             if len(ahead) >= MAX_AHEAD:
                 raise ValueError(f"{qid} already has {len(ahead)} steps waiting: let them start first (an endless queue is drift)")
         it = {"id": secrets.token_hex(4), "lab": pid, "question": str(qid), "kind": kind, "mode": mode if kind == "check" else None,
-              "provider": provider if provider in ("codex", "claude") else None, "text": text, "by": by, "added": time.time(),
+              "provider": provider, "model": model, "text": text, "by": by, "added": time.time(),
               "status": "queued", "load": load if load in LOADS else "tokens", "why": str(why or "").strip()[:500],
               "done_when": str(done_when or "").strip()[:500], "after": after, "decision": decision, "attempts": 0,
-              "resumes": resumes, "history": []}
-        _move(it, "queued", by, it["why"])
+              "resumes": resumes, "pin": bool(pin), "difficulty": difficulty, "history": []}
+        notes = improve.apply(self, it)
+        _move(it, "queued", by, it["why"] + "".join(f" ({n})" for n in notes))
         self._save_queue(items + [it])
         return it
 
     def queue_from_steward(self, sid: str, labs, kind: str, qid: str, text: str, mode: str = "audit", provider: str | None = None,
-                           load: str = "tokens", after=None, decision: str = "", why: str = "", done_when: str = "") -> dict:
+                           load: str = "tokens", after=None, decision: str = "", why: str = "", done_when: str = "",
+                           model: str | None = None, pin: bool = False, difficulty: str | None = None) -> dict:
         st = self._steward_session(sid)
         it = self.queue_add(st["project"], labs, kind, qid, text, mode, provider, by=sid, load=load, after=after,
-                            decision=decision, why=why, done_when=done_when)
+                            decision=decision, why=why, done_when=done_when, model=model, pin=pin, difficulty=difficulty)
         waiting = [i["id"] for i in self.queue(st["project"]) if i["status"] in WAITING]
-        return {"queued": it, "position": waiting.index(it["id"]) + 1 if it["id"] in waiting else None}
+        routed = [f"experiment {e} put it on {a['to']} (the plan with the most weekly headroom)"
+                  for e, a in (it.get("arms") or {}).items() if a.get("changed")]
+        return {"queued": it, "position": waiting.index(it["id"]) + 1 if it["id"] in waiting else None, "notes": routed}
 
     def _steward_session(self, sid: str) -> dict:
         s = self.db.session(sid)
@@ -1354,6 +1767,7 @@ class Manager:
             raise ValueError("only the lab's steward can queue or resolve its work")
         return s
 
+    @_queue_locked
     def resolve_step(self, iid: str, outcome: str, evidence: str = "", note: str = "", by: str = "director",
                      decision: str = "", pid: str | None = None) -> dict:
         """Close a step with its outcome, or reopen one. Done needs evidence (a commit, a branch, a file): a session
@@ -1406,6 +1820,21 @@ class Manager:
         st = self._steward_session(sid)
         return self.resolve_step(iid, outcome, evidence, note, by=sid, decision=decision, pid=st["project"])
 
+    @_queue_locked
+    def note_reason(self, iid: str, reason: str | None):
+        """The director's optional reason for what they just did to a step, kept on that history entry."""
+        if not reason:
+            return
+        if reason not in REASONS:
+            raise ValueError(f"a reason is one of {', '.join(REASONS)}")
+        items = self.db.get_state("work_queue", [])
+        it = next((i for i in items if i["id"] == iid), None)
+        h = (it or {}).get("history") or []
+        if h and h[-1].get("by") == "director" and time.time() - h[-1]["ts"] < 60:
+            h[-1]["reason"] = reason
+            self._save_queue(items)
+
+    @_queue_locked
     def queue_act(self, action: str, iid: str, provider: str | None = None, load: str | None = None) -> dict:
         """The director's controls: move a waiting step up, down or to the top, hold or resume it, cancel it, switch a
         task between ChatGPT and Claude, or say what it mostly uses (tokens, CPU, both)."""
@@ -1439,6 +1868,12 @@ class Manager:
         elif action == "provider":
             if it["kind"] != "task" or provider not in ("codex", "claude"):
                 raise ValueError("only a task's provider can change, to codex or claude")
+            if provider != it.get("provider"):
+                it["model"] = None  # a model belongs to its provider: the other plan runs its own default
+                if it.get("arms"):  # a step in an experiment, moved by hand: a protocol deviation, recorded (its arm stays)
+                    it.setdefault("deviations", []).append({"ts": time.time(), "by": "director", "what": "provider",
+                                                            "from": it.get("provider"), "to": provider})
+                _move(it, it["status"], "director", f"plan changed from {it.get('provider')} to {provider}")
             it["provider"] = provider
         elif action == "load":
             if load not in LOADS:
@@ -1449,13 +1884,21 @@ class Manager:
         self._save_queue(items)
         return it
 
+    def hard_stop(self, provider: str) -> float:
+        """The percent of any window at which autopilot stops starting work on a plan: pace.hard_stop, a number or one
+        per plan (e.g. {"claude": 95}); default 80."""
+        v = (self.cfg.get("pace") or {}).get("hard_stop")
+        return float((v.get(provider) if isinstance(v, dict) else v) or 80)
+
     def _plan_busy(self, provider: str) -> bool:
-        """A plan more than 80% used in any window: autopilot waits, keeping usage moderate."""
-        u = self.db.usage()
+        """A plan at its hard stop (default 80% used) in any window: autopilot waits, keeping usage moderate."""
+        u, stop = self.db.usage(), self.hard_stop(provider)
         if provider == "claude":
-            return float((((u.get("claude") or {}).get("info") or {}).get("utilization")) or 0) >= 0.8
+            info, now = (u.get("claude") or {}).get("info") or {}, time.time()
+            live = [w.get("utilization") for w in (info.get("windows") or {}).values() if not w.get("resets_at") or w["resets_at"] > now]
+            return 100 * max([float(x or 0) for x in live + [info.get("utilization")]]) >= stop
         if provider == "codex":
-            return any(float(w.get("usedPercent") or 0) >= 80 for w in (u.get("codex") or {}).get("windows") or [])
+            return any(float(w.get("usedPercent") or 0) >= stop for w in (u.get("codex") or {}).get("windows") or [])
         return False
 
     def _today(self, pid: str | None) -> list[dict]:
@@ -1468,8 +1911,9 @@ class Manager:
         Fable run (those are one plan's, so shared by every lab), and this PC's CPU."""
         ap, today, every = self.cfg.get("autopilot") or {}, self._today(pid), self._today(None)
         auto = [e for e in today if e.get("by") != "director"]
+        own = self.lab_conf(pid)  # a lab's own daily launches and steps at once, over the platform's (lab settings)
         # unknown_daily and fable_per_day: 0 is no daily cap
-        cap, unknown = int(ap.get("max_per_day", 4)), int((self.cfg.get("pace") or {}).get("unknown_daily", 1) or 0)
+        cap, unknown = int(own.get("max_per_day") or ap.get("max_per_day", 4)), int((self.cfg.get("pace") or {}).get("unknown_daily", 1) or 0)
         fcap = int(ap.get("fable_per_day", 1) or 0)
         fable = [e for e in every if "fable" in str(e.get("model", "")).lower()]
         log = [e for e in self.db.get_state("autopilot_log", []) if e.get("pid") == pid]
@@ -1478,7 +1922,7 @@ class Manager:
                  for p, v in self.pace().items()}
         return {"enabled": pid in (ap.get("labs") or []),
                 "launches": {"used": len(auto), "cap": cap, "frees": min(e["ts"] for e in auto) + 86400 if len(auto) >= cap else None},
-                "running": len(running), "max_concurrent": int(ap.get("max_concurrent", 2)),
+                "running": len(running), "max_concurrent": int(own.get("max_concurrent") or ap.get("max_concurrent", 2)),
                 "fable": {"used": len(fable), "cap": fcap or None, "frees": min((e["ts"] for e in fable), default=0) + 86400 if fable and fcap else None},
                 "providers": provs,
                 "cpu": ({k: cpu.get(k) for k in ("cpus", "load", "reserve")} | {"jobs": [j for j in cpu.get("jobs") or [] if j.get("lab") == pid]})
@@ -1488,6 +1932,8 @@ class Manager:
         """What stops every step of this lab from starting now, whatever its plan: autopilot off, today's launches used,
         or as many started steps running as the lab allows. None when steps may start."""
         ap = self.cfg.get("autopilot") or {}
+        if self.lab_paused(pid):
+            return "the lab is paused: steps start only when you tap Start now (Resume in its settings)"
         if pid not in (ap.get("labs") or []):
             return "autopilot is off for this lab: steps start only when you tap Start now"
         a = a or self.availability(pid)
@@ -1513,7 +1959,8 @@ class Manager:
         """Why a waiting step can't start now (None when it can), and what it would run on: what the step itself waits
         on first (the steps it comes after, the director's answer, its direction's weekly budget), then launch_block's
         resources and limits."""
-        r = self.launch_block(pid, it["kind"], it["question"], it.get("provider"), it.get("mode") or "audit", q, gate, it.get("load") or "tokens")
+        r = self.launch_block(pid, it["kind"], it["question"], it.get("provider"), it.get("mode") or "audit", q, gate, it.get("load") or "tokens",
+                              it.get("model"))
         return (self.step_waits(pid, it, lab) or r[0], r[1], r[2])
 
     def step_waits(self, pid: str, it: dict, lab: dict | None = None) -> str | None:
@@ -1542,17 +1989,15 @@ class Manager:
         return None
 
     def launch_block(self, pid: str, kind: str, qid: str, provider: str | None = None, mode: str = "audit",
-                     q: dict | None = None, gate: bool = True, load: str = "tokens") -> tuple:
-        """Why Spider Lab can't start this step now (None when it can), and the provider and model it would run on.
+                     q: dict | None = None, gate: bool = True, load: str = "tokens", step_model: str | None = None) -> tuple:
+        """Why Spider Lab can't start this step now (None when it can), and the provider and model it would run on
+        (`step_model`: the model the step names, if it names one).
         Checked in order: the lab's gate (autopilot on, today's launches, steps running; skipped with gate=False, for
-        showing each step's own reason), the question is still a direction, the plan above 80%, today's Fable run, the
+        showing each step's own reason), the question is still a direction, the plan at its hard stop, today's Fable run, the
         plan ahead of its even weekly line (token steps only: setting a CPU step running costs few tokens), a plan that
         doesn't report its weekly use (a launch or so a day), and free cores (CPU steps)."""
-        checks = (self.cfg.get("lab_checks") or {}).get(mode) or {}
-        prov = provider or ("codex" if kind == "task" else checks.get("provider") or ("codex" if mode == "formalization" else "claude"))
-        model = (checks.get("model") or "") if kind == "check" and not provider else ""
-        if kind == "check" and mode == "statement" and (f := self._formalizer(pid, qid)) and prov == f:  # as lab_check does
-            prov, model = ("claude" if f == "codex" else "codex"), ""
+        run = self.step_runner(pid, kind, qid, mode, provider, step_model)  # as the launch decides it
+        prov, model = run["provider"], run["model"] or ""
         name, at = PROVIDER_NAME.get(prov, prov), _clock
 
         def why():
@@ -1561,8 +2006,12 @@ class Manager:
                 return g
             if q is None or str(q.get("priority", "")).lower() not in ACTIVE_PRIOS:
                 return f"{qid} is no longer a primary or secondary direction"
+            if run["held"]:
+                return run["held"]
             if self._plan_busy(prov):
-                return f"the {name} plan is above 80% used"
+                return f"the {name} plan is at its {self.hard_stop(prov):g}% hard stop"
+            if t := self.start_trouble(prov):
+                return t
             if "fable" in model.lower() and a["fable"]["cap"] and a["fable"]["used"] >= a["fable"]["cap"]:
                 return f"today's Fable run is used; the next frees at {at(a['fable']['frees'])}"
             p = a["providers"].get(prov, {"state": "unknown", "today": 0, "cap": 1})
@@ -1573,11 +2022,11 @@ class Manager:
                 return (f"{name} doesn't report its weekly use, so the labs share {p['cap']} launch{'es' if p['cap'] != 1 else ''} "
                         f"a day; the next frees at {at(frees)}")
             with contextlib.suppress(OSError):
-                if (gb := shutil.disk_usage(self.cfg.dir).free / 1e9) < DISK_NEED:
-                    return f"the disk is nearly full ({gb:.0f} GB free; steps start again above {DISK_NEED} GB)"
+                if (gb := shutil.disk_usage(self.cfg.dir).free / 1e9) < (need := self.gate_value("disk_gb")):
+                    return f"the disk is nearly full ({gb:.0f} GB free; steps start again above {need:g} GB)"
             if load in ("cpu", "both"):
                 room = self.cpu_room(pid)
-                if room["free"] is not None and room["free"] < CPU_NEED:
+                if room["free"] is not None and room["free"] < self.gate_value("free_cores"):
                     return f"the CPU is busy: {room['text']}"
             return None
         return why(), prov, model
@@ -1631,6 +2080,7 @@ class Manager:
             found = look()
         return found
 
+    @_queue_locked
     def _reserve(self, iid: str, launching: dict | None):
         """Mark a step as being launched (or clear the mark), durably, before its session exists."""
         items = self.db.get_state("work_queue", [])
@@ -1683,9 +2133,9 @@ class Manager:
                 text = it["text"] + (f"\n\nWhat counts as done: {it['done_when']}" if it.get("done_when") else "")
                 if it.get("resumes"):
                     text += "\n\n" + await asyncio.to_thread(self.handoff_package, it["resumes"], it)
-                r = await self.lab_investigate(pid, labs, qid, it.get("provider") or "codex", task=text)
+                r = await self.lab_investigate(pid, labs, qid, it.get("provider") or None, it.get("model") or None, task=text)
             else:
-                r = await self.lab_check(pid, labs, qid, mode, it.get("provider"), focus=it["text"])
+                r = await self.lab_check(pid, labs, qid, mode, it.get("provider"), it.get("model") or None, focus=it["text"])
         except BaseException:
             self._reserve(iid, None)  # it never started: back to waiting
             raise
@@ -1696,13 +2146,21 @@ class Manager:
         log.append({"ts": time.time(), "pid": pid, "kind": kind, "qid": qid, "session": r["session"], "by": "director" if by == "director" else "queue",
                     "item": iid, "provider": s.get("provider") or it.get("provider") or "", "model": s.get("model") or ""})
         self.db.set_state("autopilot_log", log[-500:])
-        items = self.db.get_state("work_queue", [])
-        for i in items:  # (unless its turn already ended and _to_review recorded the start and the hand-back)
-            if i["id"] == iid and i["status"] in WAITING:
-                i.pop("launching", None)
-                i.update(session=r["session"], started=time.time(), started_by=by, sessions=(i.get("sessions") or []) + [r["session"]])
-                _move(i, "started", "director" if by == "director" else "mission control", f"session {r['session']}")
-        self._save_queue(items)
+        env = await asyncio.to_thread(self._start_env)
+        with self._qlock:
+            items = self.db.get_state("work_queue", [])
+            for i in items:  # (unless its turn already ended and _to_review recorded the start and the hand-back)
+                if i["id"] == iid and i["status"] in WAITING:
+                    i.pop("launching", None)
+                    i.update(session=r["session"], started=time.time(), started_by=by, sessions=(i.get("sessions") or []) + [r["session"]])
+                    _move(i, "started", "director" if by == "director" else "mission control", f"session {r['session']}")
+                    i["history"][-1]["env"] = env
+                    run = r.get("runner") or {}
+                    if run.get("note"):
+                        i["history"][-1]["provider_note"] = run["note"]
+                    if run.get("same_family"):
+                        i["history"][-1]["same_family"] = True
+            self._save_queue(items)
         what = f"{'a task' if kind == 'task' else 'an independent check (' + mode + ')'} on {qid}"
         st = self.steward_of(pid, live=False)
         if st:
@@ -1735,6 +2193,7 @@ class Manager:
                 + (f"The step so far:\n{hist}\n\n" if hist else "")
                 + f"Its last report:\n{_quote(report[-5000:]) if report else '(none)'}")
 
+    @_queue_locked
     def reconcile(self, pid: str, d: dict | None = None) -> list[str]:
         """Bring every started step's state in line with its session, so none stays ambiguously active (every two minutes,
         before anything starts): a session that went quiet without handing back is handed back; one that errored,
@@ -1786,16 +2245,21 @@ class Manager:
                 prov = (s or {}).get("provider") or it.get("provider") or "codex"
                 if self._plan_busy(prov) or self.pace().get(prov, {}).get("state") == "over":
                     continue  # its plan has no room yet: Spider Lab can't see when a quota resets, so it waits for headroom
-                if int(it.get("attempts") or 0) >= MAX_RESUMES:
+                if int(it.get("attempts") or 0) >= MAX_RESUMES or int(it.get("start_fails") or 0) >= MAX_START_FAILS:
+                    what = (f"interrupted {it.get('attempts')} times" if int(it.get("attempts") or 0) >= MAX_RESUMES
+                            else f"its session failed to start {it.get('start_fails')} times")
                     it.update(closed=now, outcome={"result": "blocked", "by": "mission control", "ts": now, "evidence": "",
-                                                   "note": f"interrupted {it.get('attempts')} times"})
-                    _move(it, "blocked", "mission control", f"interrupted {it.get('attempts')} times: the steward re-plans it")
+                                                   "note": what})
+                    _move(it, "blocked", "mission control", f"{what}: the steward re-plans it")
                     notes.append(f"step {it['id']} ({it['question']}: {_title(it['text'])}) was interrupted {it.get('attempts')} "
                                  "times and is blocked: re-plan it (reopen it, or queue a smaller step)")
                 elif s and s["status"] == "idle":  # the same session, its context intact: ask it to carry on
                     it["attempts"] = int(it.get("attempts") or 0) + 1
                     _move(it, "started", "mission control", f"resumed in session {s['id']} (attempt {it['attempts']})")
                     self._spawn(self._resume(s["id"]))
+                elif s and not s.get("ref"):  # its session never opened a thread: the provider failed, not the step
+                    it["start_fails"] = int(it.get("start_fails") or 0) + 1
+                    _move(it, "queued", "mission control", f"requeued: its session never started (start failure {it['start_fails']})")
                 else:  # the session can't continue: the step goes round again in a new session, with the handoff
                     it.update(attempts=int(it.get("attempts") or 0) + 1, resumes=it.get("session"))
                     _move(it, "queued", "mission control", "requeued to continue in a new session")
@@ -1826,10 +2290,24 @@ class Manager:
         with contextlib.suppress(Blocked, ValueError):
             await self.send(sid, text, via={"autopilot": True, "queue": True})
 
+    def draining(self) -> bool:
+        """A deploy is waiting to restart (it writes `<home>/DRAIN`; one older than three hours is ignored, so a deploy
+        that died can't freeze the labs). Nothing new starts meanwhile: no queued steps, wake-ups, nudges or hand-offs,
+        so the turns in flight finish and the restart can come. The director's own messages still go through."""
+        f = self.cfg.dir / "DRAIN"
+        try:
+            return f.exists() and time.time() - f.stat().st_mtime < 3 * 3600
+        except OSError:
+            return False
+
     async def dispatch(self, labs):
         """Every two minutes, per autopilot lab: bring started steps in line with their sessions, then start the first
-        waiting step that can run."""
+        waiting step that can run (not while a deploy drains: see draining)."""
+        if self.draining():
+            return
         for pid in (self.cfg.get("autopilot") or {}).get("labs") or []:
+            if self.lab_paused(pid):
+                continue
             try:
                 d = await asyncio.to_thread(labs.read, pid)
             except Exception:  # noqa: BLE001 - a lab that can't be read starts nothing
@@ -1838,24 +2316,59 @@ class Manager:
                 self.reconcile(pid, d)
             qs = {str(q.get("id")): q for q in d.get("questions") or []}
             for it in [i for i in self.queue(pid) if i["status"] == "queued"]:
-                if self.item_block(pid, it, qs.get(it["question"]), lab=d)[0] is None:
+                why = self.item_block(pid, it, qs.get(it["question"]), lab=d)[0]
+                with contextlib.suppress(Exception):
+                    self._note_wait(it["id"], why)
+                if why is None:
                     try:
                         await self.start_item(it["id"], labs)
                     except Exception as e:  # noqa: BLE001 - one bad step mustn't stop the queue: hold it with the reason
-                        items = self.db.get_state("work_queue", [])
-                        for i in items:
-                            if i["id"] == it["id"] and i["status"] in WAITING:
-                                i["note"] = f"didn't start: {e}"
-                                _move(i, "held", "mission control", i["note"])
-                        self._save_queue(items)
+                        with self._qlock:
+                            items = self.db.get_state("work_queue", [])
+                            for i in items:
+                                if i["id"] == it["id"] and i["status"] in WAITING:
+                                    i["note"] = f"didn't start: {e}"
+                                    _move(i, "held", "mission control", i["note"])
+                            self._save_queue(items)
                     break
+
+    def _start_env(self) -> dict:
+        """The machine as a step starts (research records, capture 4): sessions running, free disk, CPU and memory load,
+        and whether this PC's farm worker runs. Cheap: the compute status is cached."""
+        out = {"running": sum(1 for s in self.db.sessions() if s["status"] in LIVE)}
+        with contextlib.suppress(Exception):
+            out["disk_gb"] = round(shutil.disk_usage(self.cfg.dir).free / 1e9, 1)
+        with contextlib.suppress(Exception):
+            c = self.compute.status(max_age=120) if getattr(self, "compute", None) else None
+            if c and c.get("available"):
+                out.update(cpu=c.get("load"), mem=c.get("mem"), farm_worker=bool((c.get("worker") or {}).get("running")))
+        return out
+
+    def _note_wait(self, iid: str, why: str | None):
+        """Why a queued step can't start right now, kept on the step whenever the reason changes (numbers aside, so a pace
+        that moves a point isn't a new reason). The scheduler's decisions can't be rebuilt afterwards otherwise. It's saved
+        without notifying the page, so the Lab doesn't refetch the queue for it."""
+        key = re.sub(r"[\d.:]+", "#", why or "")
+        it = next((i for i in self.queue() if i["id"] == iid), None)
+        w = (it or {}).get("waits") or []
+        if not it or (w and w[-1].get("key") == key) or (not w and why is None):
+            return
+        with self._qlock:
+            items = self.db.get_state("work_queue", [])
+            for i in items:
+                if i["id"] == iid:
+                    i["waits"] = ((i.get("waits") or []) + [{"ts": time.time(), "reason": (why or "free to start")[:300], "key": key}])[-40:]
+            self.db.set_state("work_queue", items)
 
     def queue_text(self, pid: str, labs_data: dict | None = None) -> str:
         qs = {str(q.get("id")): q for q in (labs_data or {}).get("questions") or []}
         lines = []
         for n, i in enumerate([i for i in self.queue(pid) if i["status"] in WAITING], 1):
             why = self.item_block(pid, i, qs.get(i["question"]), lab=labs_data)[0]
-            lines.append(f"{n}. step {i['id']}: {i['question']} {i['kind']}{' (' + i['mode'] + ')' if i.get('mode') else ''} [{LOADS.get(i.get('load') or 'tokens')}]: {i['text'] or 'as the plan says'}"
+            lines.append(f"{n}. step {i['id']}: {i['question']} {i['kind']}{' (' + i['mode'] + ')' if i.get('mode') else ''}"
+                         f"{' on ' + i['model'] if i.get('model') else ''}"
+                         f"{''.join(' (' + e + ' put it on ' + a['to'] + ')' for e, a in (i.get('arms') or {}).items() if a.get('changed'))}"
+                         f" [{LOADS.get(i.get('load') or 'tokens')}]: {i['text'] or 'as the plan says'}"
                          + (" [held by the director]" if i["status"] == "held" else f" [waiting: {why}]" if why else " [starts next]"))
         for i in [i for i in self.queue(pid) if i["status"] in ("started", "interrupted", "review")]:
             lines.append(f"- step {i['id']}: {i['question']} {i['kind']}: {_title(i['text'])} [{i['status']}"
@@ -1919,10 +2432,11 @@ class Manager:
         waiting = [i for i in self.queue(pid) if i["status"] == "queued"]
         runs_on = {self.item_block(pid, i, qs.get(i["question"]), gate=False)[1] for i in waiting
                    if (i.get("load") or "tokens") in ("tokens", "both")}
-        out = [PROVIDER_NAME[p] for p in ("codex", "claude") if p not in runs_on
+        on = self.providers_on()
+        out = [PROVIDER_NAME[p] for p in ("codex", "claude") if p in on and p not in runs_on
                and self.launch_block(pid, "task", str(anyq.get("id")), p, q=anyq, gate=False)[0] is None]
         room = self.cpu_room(pid)
-        if (room["free"] or 0) >= CPU_NEED and not any((i.get("load") or "tokens") in ("cpu", "both") for i in waiting):
+        if (room["free"] or 0) >= self.gate_value("free_cores") and not any((i.get("load") or "tokens") in ("cpu", "both") for i in waiting):
             out.append("the CPU")
         return out
 
@@ -1961,13 +2475,23 @@ class Manager:
         running, nothing queued and no decision asked (Spider Lab itself starts queued steps: see `dispatch`). An idle
         research session that an active direction's Tasks name (or a task Spider Lab started for it) is nudged to
         continue. Never while a session has a wake-up rule or background work, never after it reported `blocked` or
-        `done`, never into a plan above 80% used or ahead of its weekly pace. No new sessions, no new directions."""
+        `done`, never into a plan at its hard stop or ahead of its weekly pace. No new sessions, no new directions."""
+        if self.draining():
+            return
         ap, now = self.cfg.get("autopilot") or {}, time.time()
         every = 3600 * float(ap.get("every_hours", (self.cfg.get("afk") or {}).get("every_hours", 4)))
         with contextlib.suppress(Exception):  # evidence on GitHub before anything reads the registry
             await asyncio.to_thread(self.push_handoffs, labs)
         sessions, assigned, reads = self.db.sessions(), {}, {}
+        # A session whose queue step has closed (handed back, done, failed, blocked or cancelled) has nothing left to
+        # keep moving: a nudge only sets it redoing finished work. On 2026-11-28 two finished TCG sessions, nudged,
+        # went back to reading card scans one of them had already checked, after the steward had moved the work on.
+        steps = self.db.get_state("work_queue", []) + self.db.get_state("work_archive", [])
+        closed = ({i["session"] for i in steps if i.get("session") and i.get("status") in ("review", "done", "failed", "blocked", "cancelled")}
+                  - {i["session"] for i in steps if i.get("session") and i.get("status") in ("queued", "held", "started", "interrupted")})
         for pid in list(self.cfg.projects):
+            if self.lab_paused(pid):  # paused or archived: nothing automatic, nudges included
+                continue
             try:
                 d = reads[pid] = await asyncio.to_thread(labs.read, pid)
             except Exception:  # noqa: BLE001 - a lab that can't be read just isn't nudged
@@ -1977,14 +2501,14 @@ class Manager:
                     tasks = (q.get("sections") or {}).get("Tasks", "")
                     finished = {x for line in tasks.splitlines() if "[done]" in line.lower() for x in re.findall(r"\b\d{4}-[0-9a-f]{6}\b", line)}
                     for s in sessions:
-                        if s["id"] in finished:  # its task is recorded as done: nothing to keep moving
+                        if s["id"] in finished or s["id"] in closed:  # its task is recorded as done, or its step closed
                             continue
                         if s["project"] == pid and (s["id"] in tasks or s.get("target") == f"lab:{pid}:{q.get('id')}"):
                             assigned[s["id"]] = q.get("id")
         nudged, pace = self.db.get_state("afk_nudged", {}), self.pace()
         for pid in ap.get("labs") or []:
             st, key = self.steward_of(pid), "steward:" + pid
-            if (not st or st["status"] != "idle" or st.get("bg") or now - nudged.get(key, 0) < every or self._plan_busy(st["provider"])
+            if (self.lab_paused(pid) or not st or st["status"] != "idle" or st.get("bg") or now - nudged.get(key, 0) < every or self._plan_busy(st["provider"])
                     or pace.get(st["provider"], {}).get("state") == "over"  # the steward's own turns keep to its plan's pace
                     or any(not w.get("every") for w in st.get("wake") or [])):  # it waits on a job of its own and wakes itself
                 continue
@@ -2015,8 +2539,9 @@ class Manager:
                       "queue plan steps that fit (each with its load), so one resource picks up work while another waits on "
                       "its limit.") if starving else ""
             root = Path(__file__).resolve().parent.parent
-            msg = AUTOPILOT_NUDGE.format(idle=still, road=road_text(road), sid=st["id"], py=sys.executable, ahead=QUEUE_AHEAD,
-                                         tool=root / "tools" / "mc-launch.py", queue=self.queue_text(pid, d), pace=self.pace_text())
+            msg = AUTOPILOT_NUDGE.format(**method_words(self.lab_methods(pid)), idle=still, road=road_text(road), sid=st["id"], py=sys.executable, ahead=QUEUE_AHEAD,
+                                         tool=root / "tools" / "mc-launch.py", queue=self.queue_text(pid, d), pace=self.pace_text(),
+                                         models=self.models_text())
             try:
                 await self.send(st["id"], DIRECTOR_NOTE + msg, via={"nudge": True, "autopilot": True})
             except Blocked:
@@ -2026,7 +2551,7 @@ class Manager:
             self.db.set_state("autopilot_sig", sigs)
         for sid, qid in assigned.items():
             s = self.db.session(sid)
-            if (not s or s["status"] != "idle" or s.get("archived") or s.get("relation") in ("steward", "review", "verify", "tutor")
+            if (not s or s["status"] != "idle" or s.get("archived") or s.get("relation") in ("steward", "review", "verify", "tutor", "advisor")
                     or s.get("wake") or s.get("bg") or now - (s.get("updated") or 0) < every or now - nudged.get(sid, 0) < every
                     or self._plan_busy(s["provider"]) or pace.get(s["provider"], {}).get("state") == "over"):
                 continue
@@ -2044,11 +2569,16 @@ class Manager:
 
     async def check_wakes(self):
         """Fire due wake-up rules (called every half minute). A rule waits while its session is mid-turn or
-        paused, so loops never stack up; a repeating rule is rescheduled from when it fires."""
+        paused, so loops never stack up; a repeating rule is rescheduled from when it fires. While a deploy drains,
+        due rules wait: they fire after the restart."""
+        if self.draining():
+            return
         for s in self.db.sessions():
             rules = s.get("wake") or []
             if not rules or s["status"] in LIVE or s["status"] == "paused":
                 continue
+            if s.get("project") and self.lab_paused(s["project"]) and (st := self.steward_of(s["project"], live=False)) and st["id"] == s["id"]:
+                continue  # the director paused this lab: its steward's weekly update waits until it resumes
             due = [r for r in rules if (r.get("path") and Path(r["path"]).exists()) or (r.get("at") and time.time() >= r["at"])]
             for r in due[:1]:  # one message per check: the next waits for this turn to end
                 text, seen = r["text"].replace("{date}", time.strftime("%Y-%m-%d")), r.get("seen")
@@ -2068,7 +2598,7 @@ class Manager:
                 self.update(s["id"], wake=rules or None)
 
     # ---- reviewers -----------------------------------------------------------------------------
-    async def review(self, targets: list[str], provider: str = "codex", model: str | None = None,
+    async def review(self, targets: list[str], provider: str | None = None, model: str | None = None,
                      watch: bool = True, question: str = "") -> dict:
         """Start a reviewer: a read-only chat agent given the chosen sessions' recent transcripts, to talk
         them over with the director. While watching, it is shown each new turn of those sessions and
@@ -2078,6 +2608,7 @@ class Manager:
             raise ValueError("choose at least one session to review")
         if any(s["relation"] == "review" for s in ss):
             raise ValueError("a reviewer can't review another reviewer")
+        provider = provider or self.default_provider("codex")[0]
         budget = max(4000, 40000 // len(ss))
         parts = [f"=== Chat {i}: \"{s['title']}\" ({self._about(s)}) ===\n{self._digest(s['id'], budget=budget)[0] or '(nothing yet)'}"
                  for i, s in enumerate(ss, 1)]
@@ -2203,10 +2734,13 @@ class Manager:
                                            "verifier": s["id"]})
 
     # ---- startup -----------------------------------------------------------------------------
+    @_queue_locked
     def recover(self):
         """After a restart no provider process is attached: live sessions become idle (resumable). A queued step whose
         session was cut off mid-turn, or lost its background job, is marked interrupted, never started again as a
-        second copy: the next queue pass resumes it in the same session (see reconcile)."""
+        second copy: the next queue pass resumes it in the same session (see reconcile). A deploy's drain ends here: the
+        restart it waited for has happened."""
+        (self.cfg.dir / "DRAIN").unlink(missing_ok=True)
         cut = {s["id"]: ("Spider Lab restarted mid-turn" if s["status"] in LIVE else "the restart ended its background job")
                for s in self.db.sessions(include_archived=True) if s["status"] in LIVE or s.get("bg")}
         items = self.db.get_state("work_queue", [])
@@ -2234,6 +2768,12 @@ class Manager:
         if not s:
             raise ValueError(f"no session {sid}")
         return s
+
+
+def _same_url(a, b) -> bool:
+    """Two repository URLs or paths naming the same repository (case, a trailing slash or .git aside)."""
+    n = [re.sub(r"(\.git)?/*$", "", str(x or "").strip().replace("\\", "/")).lower() for x in (a, b)]
+    return bool(n[0]) and n[0] == n[1]
 
 
 def _move(it: dict, status: str, by: str, note: str = "") -> None:

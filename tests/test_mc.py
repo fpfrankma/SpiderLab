@@ -10,6 +10,7 @@ import asyncio
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -19,90 +20,18 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tests"))
 
 from aiohttp.test_utils import TestClient, TestServer  # noqa: E402
-from claude_agent_sdk import (AssistantMessage, RateLimitEvent, ResultMessage, StreamEvent, SystemMessage,  # noqa: E402
-                              TextBlock, ToolResultBlock, ToolUseBlock, UserMessage)
-from claude_agent_sdk.types import RateLimitInfo, TaskNotificationMessage, TaskStartedMessage  # noqa: E402
+from claude_agent_sdk import ResultMessage, SystemMessage  # noqa: E402
+from claude_agent_sdk.types import RateLimitInfo  # noqa: E402
 
 from mc.__main__ import build  # noqa: E402
+from fake_claude import FakeClaude  # noqa: E402  (also used by tools/simlab.py)
 from mc.config import Config  # noqa: E402
 from mc.core import Blocked, verdict_of  # noqa: E402
 from mc.labs import claim_standing, leak_scan, split_brief  # noqa: E402
 from mc.web import make_app  # noqa: E402
-
-
-class FakeClaude:
-    """Behaves like ClaudeSDKClient for the provider: connect, query, receive_messages, interrupt."""
-    api_key_source = "none"
-
-    def __init__(self, options):
-        self.options = options
-        self.q: asyncio.Queue = asyncio.Queue()
-        self.interrupted = False
-
-    @property
-    def sid(self):  # like Claude Code: a resumed session keeps its ID
-        return getattr(self.options, "resume", None) or "claude-sess-1"
-
-    async def connect(self):
-        await self.q.put(SystemMessage(subtype="init", data={"session_id": self.sid, "model": "claude-test",
-                                                             "apiKeySource": self.api_key_source}))
-
-    async def query(self, text):
-        asyncio.create_task(self._turn(text))
-
-    async def _turn(self, text):
-        await asyncio.sleep(0.05)
-        if "edit" in text:
-            await self.q.put(AssistantMessage(content=[ToolUseBlock(id="tu1", name="Edit",
-                                                                    input={"file_path": "notes.md", "new_string": "x"})],
-                                              model="claude-test"))
-            r = await self.options.can_use_tool("Edit", {"file_path": "notes.md"}, None)
-            await self.q.put(UserMessage(content=[ToolResultBlock(tool_use_id="tu1", content="edited",
-                                                                  is_error=r.behavior != "allow")]))
-        if "slow" in text:
-            for _ in range(100):
-                if self.interrupted:
-                    break
-                await asyncio.sleep(0.02)
-        if "limit" in text:
-            await self.q.put(RateLimitEvent(rate_limit_info=RateLimitInfo(status="rejected", resets_at=4102444800,
-                                                                          rate_limit_type="five_hour", utilization=1.0),
-                                            uuid="u", session_id="claude-sess-1"))
-        if "background" in text:  # start a background task that ends after the turn, then pick up by itself
-            await self.q.put(TaskStartedMessage(subtype="task_started", data={}, task_id="bg1", description="watch the job",
-                                                uuid="t", session_id=self.sid))
-            asyncio.create_task(self._finish_background())
-        reply = f"Claude heard: {text[:50]}"
-        for i in range(0, len(reply), 10):
-            await self.q.put(StreamEvent(uuid=f"e{i}", session_id="claude-sess-1",
-                                         event={"type": "content_block_delta", "index": 0,
-                                                "delta": {"type": "text_delta", "text": reply[i:i + 10]}}))
-        await self.q.put(AssistantMessage(content=[TextBlock(text=reply)], model="claude-test"))
-        await self.q.put(ResultMessage(subtype="error_during_execution" if self.interrupted else "success",
-                                       duration_ms=50, duration_api_ms=40, is_error=False, num_turns=1,
-                                       session_id=self.sid, total_cost_usd=0.01,
-                                       usage={"input_tokens": 10, "output_tokens": 5}))
-        self.interrupted = False
-
-    async def _finish_background(self):
-        await asyncio.sleep(0.4)
-        await self.q.put(TaskNotificationMessage(subtype="task_notification", data={}, task_id="bg1", status="completed",
-                                                 output_file="", summary="job done", uuid="n", session_id=self.sid))
-        await self.q.put(AssistantMessage(content=[TextBlock(text="The job finished; continuing.")], model="claude-test"))
-        await self.q.put(ResultMessage(subtype="success", duration_ms=5, duration_api_ms=4, is_error=False, num_turns=1,
-                                       session_id=self.sid, total_cost_usd=0, usage={}))
-
-    async def receive_messages(self):
-        while True:
-            yield await self.q.get()
-
-    async def interrupt(self):
-        self.interrupted = True
-
-    async def disconnect(self):
-        pass
 
 
 def git(cwd, *a):
@@ -111,6 +40,13 @@ def git(cwd, *a):
 
 class MCTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        # The launch gate reads this machine's free disk: the tests see a roomy one (the tests of the gate itself patch
+        # it again), so a nearly full disk never fails them (the clean installation's run, 2026-11-29: 16 GB free)
+        from collections import namedtuple
+        from unittest import mock
+        roomy = mock.patch("shutil.disk_usage", return_value=namedtuple("usage", "total used free")(2000e9, 1500e9, 500e9))
+        roomy.start()
+        self.addCleanup(roomy.stop)
         self.tmp = Path(tempfile.mkdtemp())
         os.environ.update({"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
                            "GIT_COMMITTER_EMAIL": "t@t", "GIT_CONFIG_GLOBAL": str(self.tmp / "gitconfig"),
@@ -240,8 +176,14 @@ class MCTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(d["briefing"]["date"], "2026-11-26")
         self.assertEqual(d["glossary"][0]["slug"], "outerplanar-graph")
         self.assertEqual(labs.file("lab", "README.md")["text"], "hello\n")  # evidence from the same repository
+        # the lab's own pages link relative to its folder: `inbox.md` is lab/inbox.md (2026-11-29, "isn't in the repository")
+        self.assertEqual(labs.file("lab", "inbox.md")["path"], "lab/inbox.md")
+        self.assertEqual(labs.file("lab", "briefings/2026-11-26.md")["path"], "lab/briefings/2026-11-26.md")
+        self.assertEqual(labs.file("lab", "lab/inbox.md")["path"], "lab/inbox.md")
         with self.assertRaises(ValueError):
             labs.file("lab", "../secret")
+        with self.assertRaises(ValueError):
+            labs.file("lab", "nowhere.md")
         r = await self.client.get("/api/labs/lab", headers={"Authorization": f"Bearer {self.ctx.cfg.token()}"})
         self.assertEqual((await r.json())["questions"][0]["id"], "Q-001")
         # the steward: one per lab, a daily update that carries the lab's session digests
@@ -370,6 +312,25 @@ class MCTest(unittest.IsolatedAsyncioTestCase):
         readme = git(self.tmp, "--git-dir", str(public), "show", f"main:{out['folder']}/README.md")
         self.assertIn("We show the bound is 29/9.", readme)
         self.assertIn("verified by Fable adversarial audit", readme)
+        # (2026-11-28 review) the approval names what the dialog showed; a record that changed since is refused
+        with self.assertRaises(ValueError):
+            await self.m.publish("lab", labs, "bound", True, manifest="not-what-was-shown")
+        # nothing a failed attempt left in the publishing checkout rides along with the next publication
+        work = self.ctx.cfg.path("publish") / "public"
+        (work / "stray.txt").write_text("a leftover from a failed attempt\n")
+        (work / "lab" / "half-written").mkdir(parents=True, exist_ok=True)
+        (work / "lab" / "half-written" / "draft.md").write_text("private draft\n")
+        await self.m.publish("lab", labs, "bound", True, manifest=bound["manifest"])
+        tree = git(self.tmp, "--git-dir", str(public), "ls-tree", "-r", "--name-only", "main")
+        self.assertNotIn("stray.txt", tree)
+        self.assertNotIn("half-written", tree)
+        # the README Spider Lab writes (claim text, who verified, the lab's name) is leak-scanned like the rest
+        labs._cache.clear()  # reads are cached by the registry's commit
+        with mock.patch("mc.labs.public_readme", return_value="Checked in session 1126-a9e389 on C:\\Users\\user\\x"):
+            leaky = next(p for p in labs.read("lab")["publications"] if p["slug"] == "bound")
+        labs._cache.clear()
+        self.assertTrue(any(g.startswith("public README: a Spider Lab session id") for g in leaky["gate"]))
+        self.assertTrue(any("local file path" in g for g in leaky["gate"]))
         await self.m.withdraw("lab", labs, "bound")  # one step takes it down again
         self.assertNotIn(out["folder"], git(self.tmp, "--git-dir", str(public), "ls-tree", "-r", "--name-only", "main"))
         self.ctx.cfg.data.pop("publish")
@@ -400,6 +361,16 @@ class MCTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Keep your assigned research moving", nudge["text"])
         self.assertEqual(len(self.ctx.db.sessions()), n)  # no session was started
         await self.until(lambda: self.status(worker) == "idle")
+        # ...but not once its queue step has closed: a finished step's session would only redo finished work
+        saved, users = self.ctx.db.get_state("work_queue", []), lambda: len([e for e in self.ctx.db.events(worker) if e["kind"] == "user"])
+        self.ctx.db.set_state("work_queue", saved + [{"id": "closed01", "lab": "lab", "question": "Q-001", "kind": "task",
+                                                      "text": "check the base case", "status": "done", "session": worker}])
+        self.ctx.db.set_state("afk_nudged", {})
+        before = users()
+        await self.m.check_autopilot(labs)
+        self.assertEqual(users(), before)
+        self.ctx.db.set_state("work_queue", saved)
+        self.ctx.db.set_state("afk_nudged", {})
         # the work queue: the steward queues the plan's steps, the director orders them, Spider Lab starts them in order
         self.ctx.cfg.data["autopilot"] = {"labs": ["lab"], "max_per_day": 1, "max_concurrent": 1}
         with self.assertRaises(ValueError):
@@ -407,6 +378,22 @@ class MCTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             self.m.queue_from_steward(worker, labs, "task", "Q-001", "x")  # not the steward
         t1 = self.m.queue_from_steward(st, labs, "task", "Q-001", "check the base case", provider="codex")["queued"]
+        # a step can name a model (an Astra proof consult): the model picks its provider, an unknown one is refused
+        await self.m.providers["codex"].ensure()  # Codex reports its models (model/list) once it starts
+        self.assertIn("gpt-6.2-astra", self.m.models_text())
+        from mc import agent_tools
+        out = agent_tools.run(self.m, st, "queue_task", {"question": "Q-001", "assignment": "write the embedding blueprint", "model": "gpt-6.2-astra"})
+        self.assertIn("on gpt-6.2-astra", out)
+        astra = next(i for i in self.m.queue("lab") if i["text"] == "write the embedding blueprint")
+        self.assertEqual((astra["provider"], astra["model"]), ("codex", "gpt-6.2-astra"))
+        self.assertEqual(self.m.item_block("lab", astra, d["questions"][0], gate=False, lab=d)[1:], ("codex", "gpt-6.2-astra"))
+        self.assertIn("on gpt-6.2-astra", self.m.queue_text("lab", d))
+        with self.assertRaises(ValueError) as e:
+            self.m.queue_from_steward(st, labs, "task", "Q-001", "x", model="gpt-9-nope", provider="codex")
+        self.assertIn("gpt-6.2-astra", str(e.exception))  # the refusal lists what is on offer
+        self.m.queue_act("provider", astra["id"], provider="claude")  # moved to the other plan: its model goes
+        self.assertEqual([(i["provider"], i["model"]) for i in self.m.queue("lab") if i["id"] == astra["id"]], [("claude", None)])
+        self.ctx.db.set_state("work_queue", [i for i in self.ctx.db.get_state("work_queue", []) if i["id"] != astra["id"]])  # out of the way
         c1 = self.m.queue_add("lab", labs, "check", "Q-001", "C1", mode="audit", by=st)
         self.assertEqual(self.m.queue_add("lab", labs, "task", "Q-001", "Check the base case")["id"], t1["id"])  # no duplicates
         self.m.queue_act("top", c1["id"])
@@ -856,6 +843,188 @@ class MCTest(unittest.IsolatedAsyncioTestCase):
         p = codex._thread_params({"cwd": str(self.tmp)})
         self.assertEqual((p["approvalPolicy"], p["approvalsReviewer"], p["config"]), ("on-request", "user", None))
 
+    async def test_codex_queued_follow_up_doesnt_freeze_the_connection(self):
+        """A Codex session's queued follow-up goes out when its turn ends. That used to happen inside the loop that reads
+        Codex's replies, so its own turn/start reply couldn't be read: every Codex request then waited out its timeout,
+        and no session could start (2026-11-28 23:00-23:35)."""
+        from unittest import mock
+        import mc.providers.codex as cx
+        with mock.patch.object(cx, "SLOW_START", 4):  # a frozen reader shows up as this timeout
+            s = await self.m.create("codex", "first message", project="lab")
+            r = await self.m.send(s["id"], "the queued follow-up")
+            self.assertTrue(r["queued"])  # it was still starting
+            reply = lambda: next((e for e in self.ctx.db.events(s["id"]) if e["kind"] == "assistant"
+                                  and "the queued follow-up" in (e["data"].get("text") or "")), None)
+            await self.until(reply, timeout=10)
+            first_turn = next(e for e in self.ctx.db.events(s["id"]) if e["kind"] == "turn")
+            self.assertLess(reply()["ts"] - first_turn["ts"], 2.5)  # sent at once, not after the reader's timeout
+            await asyncio.sleep(0.5)
+            self.assertFalse(self.m.queues.get(s["id"]))  # delivered once: not put back to be sent a second time
+
+    async def test_sessions_that_never_start_hold_the_provider_and_spare_the_step(self):
+        """When a provider stops starting sessions, Spider Lab restarts its connection, holds new steps on it for a while
+        and doesn't spend the steps' resumes on it."""
+        from unittest import mock
+        import mc.providers.codex as cx
+        codex = self.m.providers["codex"]
+
+        async def wedged(s, prompt):
+            raise cx.StartTimeout("Codex didn't answer thread/start within 300 s")
+        with mock.patch.object(codex, "start", side_effect=wedged), mock.patch.object(codex, "restart", new=mock.AsyncMock()) as rs:
+            a = await self.m.create("codex", "one", project="lab")
+            await self.until(lambda: self.status(a["id"]) == "error")
+            self.assertIn("thread/start within 300 s", [e["data"]["text"] for e in self.ctx.db.events(a["id"]) if e["kind"] == "error"][0])
+            self.assertIsNone(self.m.start_trouble("codex"))  # one failure isn't trouble yet
+            b = await self.m.create("codex", "two", project="lab")
+            await self.until(lambda: self.status(b["id"]) == "error")
+            await self.until(lambda: rs.await_count == 1)  # the connection is restarted, once
+            self.assertIn("failed to start 2 times", self.m.start_trouble("codex"))
+        # the step whose session never opened a thread goes round again without spending a resume
+        now = time.time()
+        self.ctx.db.set_state("work_queue", [{"id": "nf1", "lab": "lab", "question": "Q-001", "kind": "task", "text": "x",
+                                              "status": "started", "session": b["id"], "added": now, "history": []}])
+        self.m.reconcile("lab", {})
+        self.m.reconcile("lab", {})
+        it = self.m.queue("lab")[0]
+        self.assertEqual((it["status"], int(it.get("attempts") or 0), it.get("start_fails")), ("queued", 0, 1))
+        self.m._start_fails.clear()  # a session that starts clears it anyway; out of the way of later tests
+        self.ctx.db.set_state("work_queue", [])
+
+    async def test_queue_edits_from_threads_dont_overwrite_each_other(self):
+        """The stewards' tools edit the queue from worker threads while the event loop edits it too. Each edit reads,
+        changes and rewrites the whole queue, so without a lock one of two overlapping edits is lost (2026-11-28 review)."""
+        import threading
+        from unittest import mock
+        now = time.time()
+        self.ctx.db.set_state("work_queue", [{"id": x, "lab": "lab", "question": "Q-001", "kind": "task", "text": x,
+                                              "status": "queued", "added": now, "history": []} for x in ("a1", "b2")])
+        real = self.ctx.db.get_state
+
+        def slow(key, default=None):  # widen the window between reading the queue and writing it back
+            v = real(key, default)
+            if key == "work_queue":
+                time.sleep(0.3)
+            return v
+        with mock.patch.object(self.ctx.db, "get_state", side_effect=slow):
+            ts = [threading.Thread(target=self.m.queue_act, args=("hold", x)) for x in ("a1", "b2")]
+            [t.start() for t in ts]
+            [t.join() for t in ts]
+        self.assertEqual({i["id"]: i["status"] for i in self.m.queue("lab")}, {"a1": "held", "b2": "held"})
+
+    async def test_stream_resumes_where_the_browser_stopped(self):
+        """A reconnecting page is sent what it missed from where it actually stopped, told to reload when that's too
+        much, and a stream dropped for falling behind ends so the browser reconnects instead of looking connected."""
+        import mc.web
+        from unittest import mock
+        tok = self.ctx.cfg.token()
+        s = await self.m.create("codex", "hello", project="lab")
+        ids = [self.ctx.db.add_event(s["id"], "system", {"text": f"e{n}"})["id"] for n in range(5)]
+
+        async def read(headers, until=b": connected"):
+            r = await self.client.get(f"/api/stream?after={ids[0]}", headers={"Authorization": f"Bearer {tok}", **headers})
+            buf = b""
+            while until not in buf:
+                buf += await asyncio.wait_for(r.content.readany(), 5)
+            r.close()
+            return buf.decode()
+        got = await read({"Last-Event-ID": str(ids[3])})  # the browser repeats its first URL but says where it stopped
+        self.assertIn(f"id: {ids[4]}", got)
+        self.assertNotIn(f"id: {ids[2]}", got)
+        with mock.patch.object(mc.web, "REPLAY", 2):
+            self.assertIn('"resync"', await read({}))  # 4 missed, 2 replayable: reload instead of a gap
+        with mock.patch.object(mc.web, "PING", 0.2):
+            r = await self.client.get("/api/stream", headers={"Authorization": f"Bearer {tok}"})
+            await asyncio.wait_for(r.content.readany(), 5)  # connected
+            for q in list(self.ctx.hub.subs):
+                self.ctx.hub.subs.discard(q)  # what publish() does to a subscriber that fell 5000 messages behind
+            async def drained():
+                while await r.content.readany():
+                    pass
+            await asyncio.wait_for(drained(), 5)  # the server ended the stream: the browser will reconnect
+            r.close()
+
+    async def test_advisor_reads_everything_and_relays_only_the_directors_words(self):
+        """The director's advisor (mc/advisor.py): a read-only Claude chat across every lab. Only the director's browser
+        can talk to it; it gets its own read-only tools, never the queue or wake-up tools; its digest needs no model call;
+        and it passes on only words quoted from the director's latest message."""
+        from mc import advisor as adv
+        director = self.ctx.cfg.director_secret()
+        browser = {"Cookie": f"mc_session={director}", "Sec-Fetch-Site": "same-origin", "Sec-Fetch-Mode": "cors", "X-MC": "1"}
+        tok = {"Authorization": f"Bearer {self.ctx.cfg.token()}", "X-MC": "1"}
+        r = await self.client.post("/api/advisor", json={"text": "what is stuck?"}, headers=tok)
+        self.assertEqual(r.status, 403)  # a script or agent with the token can't speak to it as the director
+        r = await self.client.post("/api/advisor", json={"text": "what is stuck?"}, headers=browser)
+        a = (await r.json())["session"]
+        self.assertEqual((a["relation"], a["provider"], a["model"]), ("advisor", "claude", "opus"))
+        await self.until(lambda: self.status(a["id"]) == "idle")
+        opts = self.m.providers["claude"].live[a["id"]]["client"].options
+        self.assertIn("mcp__mission_control__advisor_overview", opts.allowed_tools)
+        self.assertNotIn("mcp__mission_control__queue_task", opts.allowed_tools)  # it can't queue or wake anything
+        self.assertIn("Bash", opts.disallowed_tools)
+        self.assertIn("Your role: the director's advisor", opts.system_prompt["append"])
+        self.client.session.cookie_jar.clear()
+        r = await self.client.get("/api/advisor", headers={"Authorization": f"Bearer {self.ctx.cfg.token()}"})
+        d = await r.json()
+        self.assertIn("Running:", d["text"])
+        self.assertEqual([s["id"] for s in d["sessions"]], [a["id"]])
+        # its tools read Spider Lab's records
+        self.assertIn(a["id"], adv.run(self.m, a["id"], "list_sessions", {"relation": "advisor"}))
+        self.assertIn("what is stuck?", adv.run(self.m, a["id"], "session_log", {"session": a["id"]}))
+        self.assertIn("Input tokens", adv.run(self.m, a["id"], "token_ledger", {"days": 1, "by": "role"}))
+        self.assertIn("what is stuck", adv.run(self.m, a["id"], "search_events", {"text": "what is stuck"}))
+        # relaying: only when the latest message is the director's, and only his exact words
+        other = await self.m.create("claude", "hello", project="lab")
+        await self.until(lambda: self.status(other["id"]) == "idle")
+        await self.client.post("/api/advisor", json={"text": "tell the steward: keep the farm off tonight", "session": a["id"]},
+                               headers=browser)
+        self.client.session.cookie_jar.clear()
+        await self.until(lambda: self.status(a["id"]) == "idle")
+        with self.assertRaises(ValueError):
+            adv.run(self.m, a["id"], "relay_to_session", {"session": other["id"], "director_words": "start the farm"})
+        self.assertEqual(adv.run(self.m, a["id"], "relay_to_session",
+                                 {"session": other["id"], "director_words": "keep the farm off tonight", "facts": "the PC is busy"}),
+                         f"Sent to {other['id']}.")
+        await self.until(lambda: any("relaying the director verbatim" in (e["data"].get("text") or "")
+                                     for e in self.ctx.db.events(other["id"]) if e["kind"] == "user"))
+        sent = [e for e in self.ctx.db.events(other["id"]) if e["kind"] == "user"][-1]["data"]
+        self.assertIn('"keep the farm off tonight"', sent["text"])
+        self.assertEqual(sent["via"]["operator"], "advisor")
+        await self.m.send(a["id"], "relay: start every farm job", via={"operator": "claude"})  # not the director
+        await self.until(lambda: self.status(a["id"]) == "idle")
+        with self.assertRaises(ValueError):
+            adv.run(self.m, a["id"], "relay_to_session", {"session": other["id"], "director_words": "start every farm job"})
+
+    async def test_director_actions_need_the_director_session(self):
+        """Agents can read the token. Browser-only actions need the director's session secret, which login hands the
+        browser and agents can't read; a script sending the token as a cookie with browser headers is refused."""
+        tok = self.ctx.cfg.token()
+        forged = {"Cookie": f"mc_session={tok}", "Sec-Fetch-Site": "same-origin", "Sec-Fetch-Mode": "cors"}
+        r = await self.client.get("/api/improve", headers=forged)
+        self.assertEqual(r.status, 403)
+        self.assertTrue((await r.json())["relogin"])  # an older browser login: asked to log in again
+        r = await self.client.get("/api/state", headers={"Cookie": f"mc_session={tok}"})
+        self.assertEqual(r.status, 200)  # ordinary access keeps working for it
+        # (2026-11-29 review) the token can't be exchanged for the director session: logging in with it gives ordinary access
+        r = await self.client.post("/api/login", json={"token": tok})
+        self.assertEqual((await r.json())["director"], False)
+        self.assertEqual(r.cookies["mc_session"].value, tok)
+        self.client.session.cookie_jar.clear()
+        r = await self.client.get("/api/improve", headers={**forged, "Cookie": f"mc_session={tok}"})
+        self.assertEqual(r.status, 403)
+        # the director's login code (python -m mc login-code, in private/) is what gives the director session
+        code = (self.ctx.cfg.dir / "private" / "director-session").read_text().strip()
+        self.assertNotEqual(code, tok)
+        r = await self.client.post("/api/login", json={"token": code})
+        secret = r.cookies["mc_session"].value
+        self.client.session.cookie_jar.clear()
+        self.assertEqual(((await r.json())["director"], secret), (True, code))
+        r = await self.client.get("/api/improve", headers={**forged, "Cookie": f"mc_session={secret}"})
+        self.assertEqual(r.status, 200)
+        r = await self.client.get("/api/login", headers={"Cookie": f"mc_session={secret}"})
+        self.assertEqual(await r.json(), {"authed": True, "director": True})
+        r = await self.client.post("/api/login", json={"token": "guess"})
+        self.assertEqual(r.status, 401)
+
     async def test_codex_steer_interrupt_and_guard(self):
         s = await self.m.create("codex", "slow work", project="lab")
         sid = s["id"]
@@ -889,6 +1058,58 @@ class MCTest(unittest.IsolatedAsyncioTestCase):
         await self.until(lambda: "claude" in self.ctx.monitor.summary()["blocked"])
         with self.assertRaises(Blocked):
             await self.m.send(sid, "more")
+
+    async def test_claude_weekly_use_from_raw_windows_and_usage_command(self):
+        """The CLI leaves the top-level utilization empty well below a limit; the raw windows carry the week's use,
+        and `/usage` (a local command, no tokens) refreshes it between sessions."""
+        from mc.providers.claude import rate_limit_reading, usage_week
+        reset = time.time() + 5 * 86400
+        info = RateLimitInfo(status="allowed", resets_at=int(reset), rate_limit_type="seven_day", utilization=None,
+                             raw={"status": "allowed", "resetsAt": int(reset), "rateLimitType": "seven_day",
+                                  "unifiedWindows": {"seven_day": {"utilization": 0.36, "resetsAt": int(reset), "status": "allowed"}}})
+        r = rate_limit_reading(info)
+        self.assertEqual((r["utilization"], r["windows"]["seven_day"]["utilization"]), (0.36, 0.36))
+        self.ctx.monitor.claude_rate_limit(r)
+        p = self.m.pace()["claude"]
+        self.assertEqual((p["used"], p["state"]), (36.0, "over"))  # two days in, the line is near 29%
+        self.assertIn("points ahead", self.m.pace_text())
+        self.ctx.cfg.data["pace"] = {"ahead_allowed": {"claude": 20}}  # the director lets Claude run ahead this week
+        self.assertEqual(self.m.pace()["claude"]["state"], "on")
+        self.ctx.cfg.data.pop("pace")
+        self.assertFalse(self.m._plan_busy("claude"))
+        # a later event about another window keeps the week
+        five = RateLimitInfo(status="allowed_warning", resets_at=int(time.time() + 3600), rate_limit_type="five_hour",
+                             utilization=0.85, raw={"unifiedWindows": {"five_hour": {"utilization": 0.85, "resetsAt": int(time.time() + 3600)}}})
+        self.ctx.monitor.claude_rate_limit(rate_limit_reading(five))
+        self.assertEqual(self.m.pace()["claude"]["used"], 36.0)
+        self.assertTrue(self.m._plan_busy("claude"))  # the five-hour window is above 80%
+        self.ctx.cfg.data["pace"] = {"hard_stop": {"claude": 95}}  # the director's hard stop for Claude
+        self.assertFalse(self.m._plan_busy("claude"))
+        self.assertTrue(self.m._plan_busy("codex") is False and self.m.hard_stop("codex") == 80)
+        self.ctx.cfg.data.pop("pace")
+        # `/usage` between sessions: parsed from the command's text, and only while it stays free
+        text = "Current week (all models): 41% used · resets Dec 3, 11:59am (America/Phoenix)\nCurrent week (Fable): 8% used"
+        self.assertEqual(usage_week(text), 0.41)
+        self.assertIsNone(usage_week("no usage here"))
+        claude = self.m.providers["claude"]
+
+        def fake_query(cost, turns):
+            async def run(prompt, options):
+                self.assertEqual((prompt, options.tools, options.max_turns), ("/usage", [], 1))
+                yield SystemMessage(subtype="init", data={"apiKeySource": "none"})
+                yield ResultMessage(subtype="success", duration_ms=1, duration_api_ms=0, is_error=False, num_turns=turns,
+                                    session_id="u", total_cost_usd=cost, result=text)
+            return run
+        claude.usage_query = fake_query(0, 0)
+        self.assertEqual(await claude.plan_usage(), 0.41)
+        self.ctx.monitor.claude_week(0.41)
+        self.assertEqual(self.m.pace()["claude"]["used"], 41.0)
+        self.assertAlmostEqual(self.ctx.monitor.claude_week_read(), time.time(), delta=5)
+        claude.usage_query = fake_query(0.006, 1)  # it reached the model: never again this process
+        self.assertIsNone(await claude.plan_usage())
+        self.assertIn("model turn", claude.usage_off)
+        claude.usage_query = fake_query(0, 0)
+        self.assertIsNone(await claude.plan_usage())
 
     async def test_claude_refuses_api_key_billing(self):
         self.FakeClaude.api_key_source = "ANTHROPIC_API_KEY"
@@ -1034,6 +1255,28 @@ class MCTest(unittest.IsolatedAsyncioTestCase):
         db.x("update ledger set usd = 5 where session = 'c1'")
         self.assertEqual(DB(path).ledger()[1]["usd"], 5)  # never again
 
+    async def test_deploy_drain(self):
+        """While a deploy drains, Spider Lab starts nothing new (its own messages wait, queued) so the turns in flight end
+        and the restart can come; the director's messages still go through; the restart ends the drain."""
+        db = self.ctx.db
+        sid = (await self.m.create("claude", "hello", project="lab"))["id"]
+        await self.until(lambda: self.status(sid) == "idle")
+        (self.ctx.cfg.dir / "DRAIN").write_text("deploy")
+        self.assertTrue(self.m.draining())
+        self.assertEqual(await self.m.send(sid, "a nudge", via={"nudge": True}), {"queued": True})
+        self.assertTrue(any("Held for an update" in (e["data"].get("text") or "") for e in db.events(sid)))
+        db.update_session(sid, updated=time.time() - 120)
+        await self.m.flush_queues()  # still draining: it stays queued
+        self.assertEqual(len(db.get_state("msg_queue", {}).get(sid, [])), 1)
+        self.assertNotEqual((await self.m.send(sid, "from the director")).get("queued"), True)
+        await self.until(lambda: any("Claude heard: from the director" in (e["data"].get("text") or "") for e in db.events(sid)))
+        await self.until(lambda: self.status(sid) == "idle")
+        self.assertEqual(len(db.get_state("msg_queue", {}).get(sid, [])), 1)  # the turn's end didn't send the held nudge
+        await self.m.dispatch(self.ctx.labs)  # starts nothing while draining
+        await self.m.check_wakes()
+        self.m.recover()  # the restart
+        self.assertFalse(self.m.draining())
+
     async def test_synthetic_demo_lab(self):
         """The public demo's synthetic lab builds, passes its own registry checks, and gives the scorecard a week to compare."""
         sys.path.insert(0, str(ROOT / "tools"))
@@ -1092,14 +1335,556 @@ class MCTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("mentions", blind_denial(ws, "Bash", {"command": "type C:\\Users\\user\\.mission-control\\repos\\proj\\x.tex"}))
         self.assertIsNone(blind_denial(ws, "Bash", {"command": "python check.py"}))
 
+    async def test_routine_step_errors_dont_wake_the_director(self):
+        """(2026-11-29 operational review) An error in a session that runs a queued step is routine: the queue resumes or
+        requeues it and the steward re-plans repeated failures, so no push. A steward's or a chat's error still pushes."""
+        db, now = self.ctx.db, time.time()
+        db.set_state("push_subs", [{"endpoint": "https://web.push.apple.com/test", "keys": {"p256dh": "x", "auth": "y"}}])
+        db.set_state("notify_pending", [])
+        for sid, rel, target in (("1129-cc0001", "investigation", "lab:lab:Q-1"), ("1129-cc0002", "steward", None),
+                                 ("1129-cc0003", None, None)):
+            db.add_session({"id": sid, "provider": "codex", "model": "m", "project": "lab", "title": "t", "status": "running",
+                            "created": now, "updated": now, "archived": 0, "relation": rel, "target": target})
+        db.set_state("work_queue", [{"id": "nq01", "lab": "lab", "question": "Q-1", "kind": "task", "text": "x", "added": now,
+                                     "status": "started", "session": "1129-cc0001", "history": []}])
+        self.m.emit("1129-cc0001", "error", {"text": "the agent crashed"})
+        self.assertEqual(db.get_state("notify_pending", []), [])
+        self.m.emit("1129-cc0002", "error", {"text": "the steward crashed"})
+        self.m.emit("1129-cc0003", "error", {"text": "a chat crashed"})
+        self.assertEqual(len(db.get_state("notify_pending", [])), 2)
+        # the external health monitor's note (it restarted Spider Lab) becomes one push once Spider Lab is back, then goes
+        from mc.__main__ import watchdog_note
+        note = self.ctx.cfg.dir / "watchdog-restart.json"
+        note.write_text('{"down_since": "2026-11-29T03:10:00", "restarted": "2026-11-29T03:15:00", "at_logon": false}', encoding="utf-8")
+        self.assertIn("health monitor restarted it at 03:15", watchdog_note(self.ctx))
+        self.assertFalse(note.exists())
+        self.assertIsNone(watchdog_note(self.ctx))
+        self.assertEqual(len(db.get_state("notify_pending", [])), 3)
+        db.set_state("push_subs", []); db.set_state("notify_pending", []); db.set_state("work_queue", [])
+
+    async def test_records_stay_complete_across_interruptions_restarts_and_archiving(self):
+        """(2026-11-29 telemetry review) A step's record keeps every attempt and its tokens across: an interrupted attempt
+        requeued by Spider Lab, a session that never started, an archived session, a reopen after done, a restart's
+        recovery pass, and the step moving to the queue's archive."""
+        from mc import improve
+        db, now = self.ctx.db, time.time()
+        sess = {"1129-bb0001": ("codex", "ref-1", 300), "1129-bb0002": ("codex", "ref-2", 700), "1129-bb0003": ("codex", None, 0),
+                "1129-bb0004": ("claude", "ref-4", 900), "1129-bb0005": ("claude", "ref-5", 400)}
+        for sid, (prov, ref, tin) in sess.items():
+            db.add_session({"id": sid, "provider": prov, "model": f"{prov}-m", "project": "lab", "title": "t", "status": "idle",
+                            "created": now - 900, "updated": now - 100, "archived": 0, "usage": {"input_tokens": tin, "output_tokens": 5},
+                            **({"ref": ref} if ref else {})})
+            self.m.emit(sid, "user", {"text": f"brief {sid}", "via": None})
+        db.update_session("1129-bb0004", archived=1)  # the director archived this session afterwards
+        h = lambda *xs: [{"ts": now - 800 + i * 50, **x} for i, x in enumerate(xs)]  # noqa: E731
+        interrupted = {"id": "rs01", "lab": "lab", "question": "Q-1", "kind": "task", "load": "tokens", "by": "1126-steward", "text": "a",
+                       "added": now - 850, "status": "done", "closed": now - 100, "history": h(
+                           {"status": "queued"}, {"status": "started", "by": "mission control", "note": "session 1129-bb0001"},
+                           {"status": "interrupted", "by": "mission control", "note": "its session errored"},
+                           {"status": "queued", "by": "mission control", "note": "requeued to continue in a new session"},
+                           {"status": "started", "by": "mission control", "note": "session 1129-bb0002"}, {"status": "review"},
+                           {"status": "done", "by": "1126-steward"})}
+        never = {"id": "rs02", "lab": "lab", "question": "Q-1", "kind": "task", "load": "tokens", "by": "1126-steward", "text": "b",
+                 "added": now - 850, "status": "done", "closed": now - 100, "start_fails": 1, "history": h(
+                     {"status": "queued"}, {"status": "started", "by": "mission control", "note": "session 1129-bb0003"},
+                     {"status": "interrupted", "by": "mission control", "note": "its session errored"},
+                     {"status": "queued", "by": "mission control", "note": "requeued: its session never started (start failure 1)"},
+                     {"status": "started", "by": "mission control", "note": "session 1129-bb0004"}, {"status": "done", "by": "1126-steward"})}
+        reopened = {"id": "rs03", "lab": "lab", "question": "Q-1", "kind": "task", "load": "tokens", "by": "1126-steward", "text": "c",
+                    "added": now - 850, "status": "done", "closed": now - 100, "history": h(
+                        {"status": "queued"}, {"status": "started", "note": "session 1129-bb0005"}, {"status": "done", "by": "1126-steward"},
+                        {"status": "queued", "by": "1126-steward", "note": "reopen: the audit found a gap"},
+                        {"status": "started", "note": "session 1129-bb0005"}, {"status": "done", "by": "1126-steward"})}
+        db.set_state("work_queue", [interrupted, never, reopened])
+        self.m.recover()  # a restart's recovery pass touches nothing closed
+        self.assertEqual(improve.sync(self.m), 3)
+        recs = {r["id"]: r for r in db.steps()}
+        a, b, c = recs["rs01"], recs["rs02"], recs["rs03"]
+        self.assertEqual((a["attempts"], a["interruptions"], a["sessions"], a["tokens_in"]), (2, 1, ["1129-bb0001", "1129-bb0002"], 1000))
+        self.assertEqual([x.get("by") for x in a["data"]["history"] if x["status"] == "queued"][1:], ["mission control"])  # cause kept
+        self.assertEqual([x["ref"] for x in b["data"]["attempts"]], [None, "ref-4"])  # the start that never opened a thread
+        self.assertEqual(b["tokens_in"], 900)  # the archived session still counts
+        self.assertTrue(c["data"]["reopened_after_done"])
+        self.assertEqual((c["reopens"], c["first_pass"]), (1, 0))
+        # the queue archives a closed step: its record stays as it was, provenance included
+        before = {k: recs["rs01"][k] for k in ("attempts", "tokens_in", "provenance")}
+        db.set_state("work_archive", [interrupted])
+        db.set_state("work_queue", [never, reopened])
+        self.assertEqual(improve.sync(self.m), 0)
+        self.assertEqual({k: {r["id"]: r for r in db.steps()}["rs01"][k] for k in before}, before)
+        db.set_state("work_queue", [])
+        db.set_state("work_archive", [])
+
+    async def test_self_improvement_records_and_experiments(self):
+        """mc/improve.py and docs/EXPERIMENTS.md: research-trajectory records (missing kept apart from negative), the
+        context snapshots, every randomization kept in an append-only table, protocols frozen and amended only as new
+        versions, outcomes hidden until the planned analysis, the harm monitor, the final analysis (intention to treat
+        and completion, three-way verdict) stored once and reproducible, power, claim history from git, the quality
+        measurements, and the privacy boundaries (research.db apart from mc.db, the API, the file guard, exports)."""
+        from unittest import mock
+        from mc import improve
+        from mc.providers.claude import private_denial
+        db, now = self.ctx.db, time.time()
+        # --- records ---
+        for sid, prov, tin in (("1128-aa0001", "claude", 1000), ("1128-aa0002", "codex", 500), ("1128-aa0003", "claude", 200)):
+            db.add_session({"id": sid, "provider": prov, "model": f"{prov}-model", "project": "lab", "title": "t", "status": "idle",
+                            "created": now, "updated": now, "archived": 0, "usage": {"input_tokens": tin, "output_tokens": 10},
+                            "ref": f"ref-{sid}", "verdict": "confirmed" if sid == "1128-aa0003" else None})
+        self.m.emit("1128-aa0001", "user", {"text": "the brief", "via": None})  # the opening brief isn't the director
+        self.m.emit("1128-aa0001", "user", {"text": "try the other lemma", "via": None})  # this is
+        self.m.emit("1128-aa0001", "system", {"text": "Spider Lab pushed this session's work to GitHub: origin/mc/1128-aa0001 at abc1234"})
+        h = lambda *xs: [{"ts": now - 1000 + i * 100, **x} for i, x in enumerate(xs)]  # noqa: E731
+        task = {"id": "st000001", "lab": "lab", "question": "Q-1", "kind": "task", "load": "tokens", "by": "1126-steward", "provider": "claude",
+                "text": "prove C2 of Q-1", "added": now - 1000, "status": "done", "closed": now, "history": h(
+                    {"status": "queued"}, {"status": "started", "note": "session 1128-aa0001"}, {"status": "review"},
+                    {"status": "queued", "note": "reopened"}, {"status": "started", "note": "session 1128-aa0002"}, {"status": "review"},
+                    {"status": "done"})}
+        check = {"id": "st000002", "lab": "lab", "question": "Q-1", "kind": "check", "mode": "audit", "load": "tokens", "by": "1126-steward",
+                 "text": "audit C2", "after": ["st000001"], "added": now - 300, "status": "done", "closed": now, "session": "1128-aa0003",
+                 "history": h({"status": "queued"}, {"status": "started", "note": "session 1128-aa0003"}, {"status": "done"})}
+        gone = {"id": "st000003", "lab": "lab", "question": "Q-2", "kind": "task", "load": "tokens", "by": "1126-steward", "text": "x",
+                "added": now - 200, "status": "cancelled", "closed": now, "outcome": {"result": "superseded", "note": "re-planned", "by": "1126-steward"},
+                "history": h({"status": "queued"}, {"status": "cancelled", "note": "re-planned"})}
+        db.set_state("work_queue", [task, check, gone])
+        self.assertEqual(improve.sync(self.m), 3)
+        self.assertEqual(improve.sync(self.m), 0)  # unchanged: nothing rewritten
+        recs = {r["id"]: r for r in db.steps()}
+        r = recs["st000001"]
+        self.assertEqual((r["attempts"], r["reopens"], r["first_pass"], r["tokens_in"], r["provenance"]), (2, 1, 0, 1500, "backfill"))
+        self.assertEqual([a["ref"] for a in r["data"]["attempts"]], ["ref-1128-aa0001", "ref-1128-aa0002"])
+        self.assertEqual(r["data"]["human"]["director_messages"], 1)
+        self.assertEqual([(a["branch"], a["sha"]) for a in r["data"]["artifacts"]], [("origin/mc/1128-aa0001", "abc1234")])
+        self.assertEqual([(v["step"], v["verdict"]) for v in r["data"]["verifiers"]], [("st000002", "confirmed")])
+        # --- capture 4 (2026-11-29 telemetry audit) ---
+        self.assertEqual(improve.context(self.m)["capture"], improve.CAPTURE_VERSION)  # instrumentation is in the policy context
+        # what a session shows after its step closed refreshes the record: tokens (kept apart), pushes, kernel checks
+        self.m.update("1128-aa0002", usage={"input_tokens": 900, "output_tokens": 30})  # a ledger increment after the close
+        self.m.emit("1128-aa0002", "system", {"text": "Working tree at 0123456789ab (mc/1128-aa0002).", "start_commit": "0123456789abcdef"})
+        self.m.emit("1128-aa0002", "system", {"text": "Reasoning effort: low.", "reasoning_effort": "low"})
+        for sha in ("def5678", "9abcdef"):
+            self.m.emit("1128-aa0002", "system", {"text": f"Spider Lab pushed this session's work to GitHub: origin/mc/1128-aa0002 at {sha}"})
+        self.m.emit("1128-aa0002", "system", {"text": "Kernel check: passed.", "formal": {"ok": True, "entries": [{}], "problems": [],
+                                                                                         "commit": "9abcdef0", "dirty": False, "resource": False}})
+        self.assertEqual(improve.sync(self.m), 1)
+        r = {x["id"]: x for x in db.steps()}["st000001"]
+        self.assertEqual((r["tokens_in"], r["data"]["tokens_after_close"]["in"]), (1900, 400))
+        a2 = r["data"]["attempts"][1]
+        self.assertEqual((a2["start_commit"], a2["reasoning_effort"]), ("0123456789abcdef", "low"))
+        self.assertEqual([a["sha"] for a in r["data"]["artifacts"]], ["abc1234", "def5678", "9abcdef"])  # every push, not the last
+        self.assertEqual([(k["ok"], k["commit"], k["dirty"]) for k in r["data"]["kernel_checks"]], [(True, "9abcdef0", False)])
+        # why a step waited: the scheduler's reasons as they change (numbers aside), and the machine as it starts
+        wq = db.get_state("work_queue", [])
+        db.set_state("work_queue", wq + [{"id": "st000009", "lab": "lab", "question": "Q-1", "kind": "task", "text": "w",
+                                          "added": now, "status": "queued", "history": []}])
+        for why in ("the CPU is busy: 1 of 16 free", "the CPU is busy: 2 of 16 free", "the disk is nearly full (12 GB free)", None):
+            self.m._note_wait("st000009", why)
+        waits = next(i for i in db.get_state("work_queue", []) if i["id"] == "st000009")["waits"]
+        self.assertEqual([w["reason"] for w in waits], ["the CPU is busy: 1 of 16 free", "the disk is nearly full (12 GB free)", "free to start"])
+        self.assertTrue({"running", "disk_gb"} <= set(self.m._start_env()))
+        db.set_state("work_queue", wq)
+        self.assertEqual(r["data"]["claims_ref"], ["Q-1:C2"])
+        self.assertIn("context", r["data"]["missing"])  # closed before capture began: not recorded, and said so
+        self.assertIsNone(r["data"]["context"]["at_start"])
+        g = recs["st000003"]
+        self.assertEqual((g["tokens_in"], g["usd"]), (None, None))  # no session: missing, not zero
+        self.assertIn("tokens", g["data"]["missing"])
+        self.assertEqual(g["data"]["withdrawal"]["reason"], "re-planned")
+        self.assertEqual(recs["st000002"]["verdict"], "confirmed")
+        self.assertIsNotNone(db.rconn)  # the research layer lives in research.db, apart from the agents' mc.db
+        self.assertFalse(db.q("select name from sqlite_master where name = 'steps'"))
+        # --- context snapshots ---
+        sha = improve.capture_context(self.m)
+        self.assertEqual(improve.capture_context(self.m), sha)
+        self.assertEqual(len(db.rows("contexts")), 1)
+        self.ctx.cfg.data["pace"] = {"ahead_allowed": {"claude": 20}}
+        self.assertNotEqual(improve.capture_context(self.m), sha)  # a policy change is a new context
+        self.ctx.cfg.data.pop("pace")
+        self.assertTrue(db.rstate("capture_started"))
+        # --- power ---
+        self.assertAlmostEqual(improve.power_ni(0.85, -0.10, 40), 0.24, places=2)
+        self.assertEqual(improve.n_ni(0.85, -0.10, 0.8), 201)
+        self.assertEqual(improve.classify(-0.05, 0.08, -0.10), "non-inferior")
+        self.assertEqual(improve.classify(-0.30, -0.12, -0.10), "inferior")
+        self.assertEqual(improve.classify(-0.15, 0.05, -0.10), "inconclusive")
+        self.assertEqual((round(improve.wilson(8, 10)[0], 3), round(improve.wilson(8, 10)[1], 3)), (0.490, 0.943))
+        # --- an experiment: frozen, versioned, never silently edited ---
+        spec = {"title": "Route to headroom", "hypothesis": "h", "lever": "routing", "unit": "step",
+                "eligible": {"kinds": ["task"], "loads": ["tokens", "both"]},
+                "arms": [{"name": "control", "description": "the steward's choice"}, {"name": "treatment", "description": "most headroom"}],
+                "primary": {"metric": "first_pass", "kind": "non-inferiority", "margin": -0.10, "assumed_rate": 0.85},
+                "min_per_arm": 12, "max_days": 21}
+        with self.assertRaises(ValueError):
+            improve.create(db, {**spec, "lever": "telepathy"})
+        exp = improve.create(db, spec)
+        self.assertEqual((exp["id"], exp["version"], exp["stage"]), ("E-001", 1, "pilot"))
+        self.assertTrue(improve.intact(exp, db))
+        self.assertEqual(len(db.rows("protocols")), 1)
+        self.assertLess(exp["power"]["power_simulated"], 0.5)
+        tampered = {**exp, "min_per_arm": 3}
+        self.assertFalse(improve.intact(tampered, db))  # an edited spec no longer matches its hash or the protocol on record
+        # assignments: fixed, balanced, written once, with intended and assigned plans and the context
+        arms = [improve.arm(exp, f"s{i:05d}") for i in range(400)]
+        self.assertTrue(150 < arms.count("treatment") < 250)
+        base = {"lab": "lab", "question": "Q-1", "kind": "task", "load": "tokens", "by": "1126-steward", "provider": "claude", "text": "write the section"}
+        for bad in ({"by": "director"}, {"model": "gpt-6.2-astra"}, {"pin": True}, {"kind": "check"}, {"load": "cpu"},
+                    {"text": "You are a non-author verifier. Reproduce C3."}):
+            self.assertFalse(improve.eligible(exp, {**base, **bad}), bad)
+        self.m.pace = lambda: {"claude": {"state": "on", "ahead": 12.0}, "codex": {"state": "under", "ahead": -9.0}}
+        steps = {}
+        for i in range(400):
+            if len([s for s in steps.values() if s["arms"]["E-001"]["arm"] == "treatment"]) >= 14 and \
+                    len([s for s in steps.values() if s["arms"]["E-001"]["arm"] == "control"]) >= 14:
+                break
+            it = {**base, "id": f"x{i:05d}", "question": f"Q-{i % 9}"}
+            improve.apply(self.m, it)
+            if it.get("arms"):
+                steps[it["id"]] = it
+        asg = db.rows("assignments", "experiment = 'E-001'")
+        self.assertEqual(sorted(a["step"] for a in asg), sorted(steps))  # every randomization, in the append-only table
+        t0 = next(a for a in asg if a["arm"] == "treatment")
+        self.assertEqual((t0["intended_provider"], t0["assigned_provider"], t0["changed"]), ("claude", "codex", 1))
+        self.assertTrue(t0["context"] and json.loads(t0["pace"])["codex"]["ahead"] == -9.0)
+        counts = {x: sum(1 for a in asg if a["arm"] == x) for x in ("control", "treatment")}
+        self.assertTrue(min(counts.values()) == 12 or all(v >= 12 for v in counts.values()))
+        extra = {**base, "id": "late00001"}
+        improve.apply(self.m, extra)
+        self.assertNotIn("arms", extra)  # recruitment complete: nothing beyond the planned population is randomized
+        self.assertFalse(db.append("assignments", {"experiment": "E-001", "version": 1, "step": t0["step"], "arm": "control", "ts": now}))  # never overwritten
+        del self.m.pace
+        # interim: outcomes hidden, harm monitor only
+        pop, _ = improve.population(exp, db)
+        self.assertEqual(sum(1 for p in pop if p["arm"] == "t"), 12)
+        a1 = improve.analyze(exp, db)
+        self.assertIn(a1["phase"], ("recruiting", "awaiting outcomes"))
+        self.assertNotIn("final", a1)
+        self.assertFalse({"k", "rates", "success", "first_pass"} & {k for v in a1["population"].values() for k in v})  # no outcomes yet
+        # the harm monitor, mid-study (outcomes still open): a treatment far worse than the margin trips it
+        for p_ in [x for x in pop if x["arm"] == "c"][:10] + [x for x in pop if x["arm"] == "t"][:10]:
+            db.upsert_step({"id": p_["step"], "lab": "lab", "question": p_["question"], "kind": "task", "result": "done", "closed": now,
+                            "first_pass": int(p_["arm"] == "c"), "provider": "codex", "arms": {}, "provenance": "live", "data": {}, "sessions": []})
+        hm = improve.analyze(exp, db, store=False)
+        self.assertEqual((hm["phase"], hm["harm"]["signal"]), ("awaiting outcomes", True))
+        self.assertIn("HARM SIGNAL", hm["reading"])
+        # close the population: control does well, treatment badly enough to trip the harm monitor first
+        def close(arm_name, n_ok, n_withdrawn=0):
+            q = [p for p in pop if p["arm_name"] == arm_name]
+            for k, p in enumerate(q):
+                st = "cancelled" if k < n_withdrawn else "done"
+                ok = k >= n_withdrawn and k < n_withdrawn + n_ok
+                hist = [{"ts": now, "status": "queued"}, {"ts": now + 1, "status": "started", "note": "session 1128-aa0002"}]
+                hist += [{"ts": now + 2, "status": st}] if (ok or st == "cancelled") else [{"ts": now + 2, "status": "review"},
+                                                                                          {"ts": now + 3, "status": "queued"},
+                                                                                          {"ts": now + 4, "status": "started"}, {"ts": now + 5, "status": "done"}]
+                db.upsert_step({"id": p["step"], "lab": "lab", "question": p["question"], "kind": "task", "result": st, "closed": now + 6,
+                                "first_pass": int(ok), "provider": "codex", "arms": {"E-001": {"arm": arm_name}}, "provenance": "live",
+                                "data": {"withdrawal": {"reason": "re-planned"} if st == "cancelled" else None}, "sessions": []})
+        close("control", 11, 0)
+        close("treatment", 0, 0)
+        harm = improve.analyze(exp, db, store=False)
+        self.assertEqual(harm["phase"], "final")  # all closed: the final analysis, here showing inferiority
+        self.assertEqual(harm["final"]["verdict"], "inferior")
+        close("treatment", 10, 1)
+        a2 = improve.analyze(exp, db)
+        f = a2["final"]
+        self.assertEqual(f["itt"]["n"], [12, 12])  # every assigned step
+        self.assertEqual(f["completion"]["n"], [12, 11])  # the withdrawn step is out of the completion analysis
+        self.assertEqual(f["itt"]["k"], [11, 10])
+        self.assertIn(f["verdict"], ("non-inferior", "inconclusive", "inferior"))
+        self.assertTrue(f["reading"].startswith("PILOT "))
+        self.assertEqual(a2["population"]["treatment"]["withdrawn"], 1)
+        self.assertEqual(a2["population"]["treatment"]["withdrawal_reasons"], ["re-planned"])
+        self.assertEqual(len(db.rows("analyses", "kind = 'final'")), 1)
+        close("treatment", 12, 0)  # data changed under a stored final analysis:
+        self.assertEqual(improve.analyze(exp, db)["final"], f)  # the stored result stands
+        self.assertFalse(improve.reproduce(exp, db))  # and the change is detected
+        # amendments: new versions with their reason, flagged when substantive after data
+        with self.assertRaises(ValueError):
+            improve.amend(db, "E-001", {"min_per_arm": 20}, "")
+        e2 = improve.amend(db, "E-001", {"min_per_arm": 20}, "pilot extended")
+        self.assertEqual((e2["version"], len(db.rows("protocols"))), (2, 2))
+        self.assertTrue(e2["amendments"][0]["substantive_after_data"])
+        self.assertTrue(improve.intact(e2, db))
+        # --- claim history from git, and the quality measurements ---
+        work = self.tmp / "qw"
+        git(self.tmp, "clone", "-q", str(self.tmp / "proj.git"), str(work))
+        (work / "lab" / "questions").mkdir(parents=True)
+        for st, by in (("written", ""), ("reviewed", " | verified_by: Fable audit 1128-aa0003 | evidence: a.md"),
+                       ("refuted", " | verified_by: Fable audit 1128-aa0003 | evidence: a.md")):
+            (work / "lab" / "LAB.md").write_text("---\nname: Test Lab\n---\n")
+            (work / "lab" / "questions" / "Q-1.md").write_text(f"---\nid: Q-1\ntitle: q\npriority: primary\n---\n## Claim standing\n- C1: {st}{by}\n")
+            git(work, "add", "-A"); git(work, "commit", "-qm", st)
+        git(work, "push", "-q", "origin", "main")
+        self.ctx.projects.clone("proj")
+        self.assertEqual(improve.claims_sync(self.m), 3)
+        self.assertEqual(improve.claims_sync(self.m), 0)
+        # claim evidence (capture 4): per commit, the claims whose verified_by/evidence text changed; replayed in order
+        ce = db.rows("claim_evidence", "lab = ?", ("lab",), order="ts, seq")
+        self.assertEqual(len(ce), 3)
+        changed = [json.loads(x["changed"]) for x in ce]
+        self.assertEqual(changed[2], {})  # the third commit changed the standing, not who verified it
+        self.assertIn("Fable audit 1128-aa0003", changed[1]["Q-1:C1"])
+        self.assertEqual([s for _, s, _ in improve.claim_history(db, "lab")["Q-1:C1"]], ["written", "reviewed", "refuted"])
+        ql = improve.quality(db, "lab")
+        self.assertEqual((ql["claims_reached_review"], ql["claims_refuted_or_superseded"]), (1, 1))
+        self.assertEqual(ql["tasks_by_linked_verification"]["confirmed"], 1)
+        # --- privacy ---
+        home = self.ctx.cfg.dir
+        self.assertIsNotNone(private_denial("Read", {"file_path": "C:/Users/<you>/.mission-control/research.db"}))
+        self.assertIsNotNone(private_denial("Read", {"file_path": str(Path("C:/Users/<you>/.mission-control") / "research.db")}))
+        self.assertIsNotNone(private_denial("Bash", {"command": "sqlite3 C:/Users/<you>/.mission-control/research.db .dump"}))
+        self.assertIsNotNone(private_denial("Bash", {"command": "type C:\\Users\\user\\.mission-control\\token"}))
+        self.assertIsNone(private_denial("Bash", {"command": "python tools/mc-launch.py 1126-x task Q-1 --brief y"}))
+        self.assertIsNone(private_denial("Read", {"file_path": "C:/Users/<you>/.mission-control/mc.db"}))  # operational state stays open
+        improve.ensure_private(home)
+        self.assertIn("*", (home / ".gitignore").read_text())
+        repo = self.tmp / "tracked"
+        repo.mkdir()
+        git(repo, "init", "-q")
+        self.assertIsNotNone(improve.export_allowed(repo / "exports"))  # never into a tracked folder
+        (repo / ".gitignore").write_text("exports/\n")
+        self.assertIsNone(improve.export_allowed(repo / "exports"))
+        out = home / "exports" / "test"  # the private exports folder (its .gitignore keeps it out of any repository)
+        m = improve.export_bundle(db, out)
+        self.assertEqual(m["files"]["steps.jsonl"]["rows"], len(db.steps()))
+        self.assertEqual(m["files"]["assignments.jsonl"]["rows"], len(asg))
+        import hashlib
+        self.assertEqual(hashlib.sha256((out / "steps.jsonl").read_bytes()).hexdigest(), m["files"]["steps.jsonl"]["sha256"])
+        self.assertNotIn("events.jsonl", m["files"])  # transcripts only on request
+        # orchestration overhead and attribution travel with the dataset (capture 4): every session, the ledger, plan
+        # history and claim evidence
+        self.assertEqual(m["files"]["sessions.jsonl"]["rows"], len(db.sessions(include_archived=True)))
+        self.assertEqual(m["files"]["ledger.jsonl"]["rows"], len(db.ledger(0)))
+        self.assertIn("plan_history.jsonl", m["files"])
+        self.assertEqual(m["files"]["claim_evidence.jsonl"]["rows"], 3)
+        tok = self.ctx.cfg.token()
+        r = await self.client.get("/api/improve", headers={"Authorization": f"Bearer {tok}"})
+        self.assertEqual(r.status, 403)  # a script or agent with the token can't read the dataset
+        r = await self.client.get("/api/improve", headers={"Cookie": f"mc_session={tok}", "Sec-Fetch-Site": "same-origin", "Sec-Fetch-Mode": "cors"})
+        self.assertEqual(r.status, 403)  # nor by sending the token as the browser's cookie
+        director = self.ctx.cfg.director_secret()  # what the director's browser holds after logging in
+        r = await self.client.get("/api/improve", headers={"Cookie": f"mc_session={director}", "Sec-Fetch-Site": "same-origin", "Sec-Fetch-Mode": "cors"})
+        s = await r.json()
+        self.assertEqual((r.status, s["experiments"][0]["id"]), (200, "E-001"))
+        # approved 11-28: a prospective difficulty, the director's optional reasons, each attempt's brief hash
+        with self.assertRaises(ValueError) as e:
+            self.m.queue_add("lab", self.ctx.labs, "task", "Q-1", "x", difficulty="impossible")
+        self.assertIn("routine, standard, hard", str(e.exception))
+        rec1 = {x["id"]: x for x in db.steps()}["st000001"]
+        self.assertEqual(rec1["data"]["attempts"][0]["brief_sha256"], hashlib.sha256(b"the brief").hexdigest())
+        self.assertIn("difficulty", rec1["data"]["missing"])  # backfilled steps never had one
+        db.add_session({"id": "1128-rs0001", "provider": "claude", "model": "m", "project": "lab", "title": "t", "status": "paused",
+                        "created": now, "updated": now, "archived": 0})
+        self.m.emit("1128-rs0001", "user", {"text": "brief", "via": {"queue": True}})
+        with self.assertRaises(ValueError):
+            await self.m.send("1128-rs0001", "x", reason="vibes")
+        await self.m.send("1128-rs0001", "use the other lemma", reason="redirect")  # paused: queued, recorded
+        rq = {**base, "id": "rs000001", "status": "done", "closed": now, "difficulty": "hard", "session": "1128-rs0001", "added": now,
+              "history": [{"ts": now, "status": "queued", "by": "1126-steward"}, {"ts": now, "status": "started", "note": "session 1128-rs0001"},
+                          {"ts": now, "status": "held", "by": "director", "reason": "priority"}, {"ts": now, "status": "done"}]}
+        rr = improve.record(rq, db)
+        self.assertEqual((rr["data"]["difficulty"], sorted(rr["data"]["human"]["reasons"])), ("hard", ["priority", "redirect"]))
+        self.assertNotIn("difficulty", rr["data"]["missing"])
+        nq = {**base, "id": "nr000001", "status": "held", "history": [{"ts": now - 600, "status": "queued", "by": "director"},
+                                                                        {"ts": time.time(), "status": "held", "by": "director"}]}
+        db.set_state("work_queue", [nq])
+        self.m.note_reason("nr000001", "scope")
+        h2 = db.get_state("work_queue")[0]["history"]
+        self.assertEqual((h2[-1].get("reason"), h2[0].get("reason")), ("scope", None))  # only the action just taken
+        # research.db lives in private/, moved there from its first home with its WAL files
+        self.assertTrue((home / "private" / "research.db").exists())
+        old = self.tmp / "oldhome"
+        old.mkdir()
+        c0 = sqlite3.connect(old / "research.db"); c0.execute("create table t (x)"); c0.commit(); c0.close()
+        from mc.db import DB
+        DB(old / "mc.db")
+        self.assertEqual(((old / "research.db").exists(), (old / "private" / "research.db").exists()), (False, True))
+        self.assertIsNotNone(private_denial("Read", {"file_path": "C:/Users/<you>/.mission-control/private/research.db"}))
+        self.assertIsNotNone(private_denial("Bash", {"command": "type C:/Users/<you>/.mission-control/research/BACKLOG.md"}))
+        # the Codex boundary: where the sandbox group exists, the private folders deny it at the OS level
+        if os.name == "nt" and subprocess.run(["net", "localgroup", "CodexSandboxUsers"], capture_output=True).returncode == 0:
+            applied = improve.ensure_private(home)
+            self.assertEqual(len(applied), 4)  # private/, exports/, research/ and push/ (the push-signing key, 2026-11-29)
+            self.assertTrue(any(a.endswith("push") for a in applied))
+            acl = lambda: subprocess.run(["icacls", str(home / "private")], capture_output=True, text=True).stdout  # noqa: E731
+            self.assertEqual(acl().count("CodexSandboxUsers:(OI)(CI)(N)"), 1)  # an explicit deny-all for the sandbox group
+            self.assertEqual(len(improve.ensure_private(home)), 4)
+            self.assertEqual(acl().count("CodexSandboxUsers:(OI)(CI)(N)"), 1)  # idempotent: not added twice
+        # a director's move of an experiment step is a recorded deviation; its arm stays
+        q = {**base, "id": "dv000001", "status": "queued", "history": [], "arms": {"E-001": {"arm": "treatment", "from": "claude", "to": "codex"}}, "provider": "codex"}
+        db.set_state("work_queue", [q])
+        self.m.queue_act("provider", "dv000001", provider="claude")
+        moved = db.get_state("work_queue")[0]
+        self.assertEqual((moved["deviations"][0]["from"], moved["deviations"][0]["to"], moved["arms"]["E-001"]["arm"]), ("codex", "claude", "treatment"))
+
+    async def test_phone_notifications(self):
+        """Pushes to the director's phone (mc/push.py, mc/notify.py): the RFC 8291 encryption, what queues (decisions,
+        discoveries, issues) and what doesn't, bursts merged into one push, quiet hours holding all but issues, a gone
+        phone forgotten, and the page's API."""
+        from datetime import datetime
+        from types import SimpleNamespace
+        from unittest import mock
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from mc import push
+        from mc.notify import in_quiet
+        # RFC 8291's worked example, byte for byte
+        body = push.encrypt(b"When I grow up, I want to be a watermelon",
+                            push.unb64u("BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4"),
+                            push.unb64u("BTBZMqHH6r4Tts7J_aSIgg"), push.private_from_raw(push.unb64u("yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw")),
+                            push.unb64u("DGv6ra1nlYgDCS1FRnbzlw"))
+        self.assertEqual(push.b64u(body), "DGv6ra1nlYgDCS1FRnbzlwAAEABBBP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A_"
+                                          "yl95bQpu6cVPTpK4Mqgkf1CXztLVBSt2Ks3oZwbuwXPXLWyouBWLVWGNWQexSgSxsj_Qulcy4a-fN")
+        ua, secret = ec.generate_private_key(ec.SECP256R1()), os.urandom(16)
+        sub = {"endpoint": "https://push.example/abc", "keys": {"p256dh": push.b64u(push._raw_public(ua)), "auth": push.b64u(secret)}}
+        got, codes = [], [201]
+
+        def service(s, msg, vapid, **kw):  # stands in for the push service: the phone's side decrypts what it relays
+            enc = push.encrypt(json.dumps(msg).encode(), push.unb64u(s["keys"]["p256dh"]), push.unb64u(s["keys"]["auth"]))
+            self.assertTrue(vapid.header(s["endpoint"]).startswith("vapid t="))
+            got.append(json.loads(push.decrypt(enc, ua, secret)))
+            return codes[0]
+        n = self.ctx.notifier
+        n.sender = service
+        self.assertFalse(n.add("issue", "x"))  # nothing queues before a phone subscribes
+        n.subscribe(sub, "iPhone")
+        n.set_settings({"quiet": ""})
+        # an issue: a session stopping with an error, pushed at once
+        self.ctx.db.add_session({"id": "1128-nt0001", "provider": "claude", "project": "lab", "title": "x", "status": "idle",
+                                 "created": time.time(), "updated": time.time(), "archived": 0})
+        self.m.emit("1128-nt0001", "error", {"text": "Claude Code session stopped"})
+        self.assertEqual(n.flush(), 1)
+        self.assertEqual((got[-1]["title"], got[-1]["url"]), ("Issue", "/#s=1128-nt0001"))
+        self.assertIn("Test Lab", got[-1]["body"])
+        # the registry: the first look records where it stands; then a new inbox item, a claim reaching reviewed and a
+        # release turning ready queue; a claim refuted doesn't
+        snap = {"claims": {"Q-1:C1": "written", "Q-1:C2": "reviewed"}, "publications": {"r1": "draft"},
+                "inbox": [{"status": "open", "title": "Old question"}]}
+        labs = SimpleNamespace(spec=lambda pid: {"repo": "proj"} if pid == "lab" else None, snapshot=lambda pid: snap)
+        with mock.patch("mc.notify.shutil.disk_usage", return_value=SimpleNamespace(free=500e9)):
+            n.watch(labs, self.m, force=True)
+            self.assertEqual(self.ctx.db.get_state("notify_pending"), [])
+            snap = {"claims": {"Q-1:C1": "reviewed", "Q-1:C2": "refuted"}, "publications": {"r1": "ready"},
+                    "inbox": [{"status": "open", "title": "Old question"}, {"status": "open", "title": "Which bound?"}]}
+            n.watch(labs, self.m, force=True)
+        pend = self.ctx.db.get_state("notify_pending")
+        self.assertEqual(sorted(p["kind"] for p in pend), ["decision", "decision", "discovery"])
+        self.assertIn("Test Lab: Q-1 C1 is now reviewed", [p["text"] for p in pend])
+        self.assertEqual(n.flush(), 0)  # inside the gap after the last push
+        self.ctx.db.set_state("notify_last", time.time() - 600)
+        self.assertEqual(n.flush(), 1)  # the burst goes as one push
+        self.assertEqual((got[-1]["title"], got[-1]["url"]), ("Spider Lab: 3 updates", "/#lab=lab"))
+        with mock.patch("mc.notify.shutil.disk_usage", return_value=SimpleNamespace(free=500e9)):
+            n.watch(labs, self.m, force=True)
+        self.assertEqual(self.ctx.db.get_state("notify_pending"), [])  # nothing new: nothing again
+        # quiet hours hold all but issues
+        n.set_settings({"quiet": "00:00-23:59"})
+        self.ctx.db.set_state("notify_last", 0)
+        n.add("discovery", "held for the morning", key="k1")
+        self.assertEqual(n.flush(), 0)
+        n.add("issue", "the farm is down", key="k2")
+        self.assertEqual(n.flush(), 1)
+        self.assertEqual(got[-1]["body"], "the farm is down")
+        self.assertEqual([p["text"] for p in self.ctx.db.get_state("notify_pending")], ["held for the morning"])
+        self.assertTrue(in_quiet("23:00-07:00", datetime(2026, 11, 28, 2, 0).timestamp()))
+        self.assertFalse(in_quiet("23:00-07:00", datetime(2026, 11, 28, 12, 0).timestamp()))
+        self.assertFalse(in_quiet("", time.time()))
+        # a kind switched off doesn't queue; a phone the service says is gone (410) is forgotten
+        n.set_settings({"discovery": False, "quiet": ""})
+        self.assertFalse(n.add("discovery", "off", key="k3"))
+        codes[0] = 410
+        self.ctx.db.set_state("notify_last", 0)
+        n.add("issue", "gone", key="k4")
+        n.flush()
+        self.assertEqual(n.subscriptions(), [])
+        # the page's API: the key to subscribe with, subscribing, settings, a test push
+        codes[0] = 201
+        h = {"Authorization": f"Bearer {self.ctx.cfg.token()}", "X-MC": "1"}
+        st = await (await self.client.get("/api/push", headers=h)).json()
+        self.assertEqual(len(push.unb64u(st["key"])), 65)  # an uncompressed P-256 public key
+        r = await self.client.post("/api/push/subscribe", json={"subscription": sub}, headers=h)
+        self.assertEqual(len((await r.json())["devices"]), 1)
+        r = await self.client.post("/api/push/settings", json={"quiet": "nonsense"}, headers=h)
+        self.assertEqual(r.status, 400)
+        r = await self.client.post("/api/push/test", json={}, headers=h)
+        self.assertEqual((await r.json())["sent"], {"push.example": 201})
+        self.assertEqual(got[-1]["body"], "Notifications work on this device.")
+
+    async def test_kernel_check_cut_off_by_restart_runs_again(self):
+        """A restart during a formalization's kernel check (it runs in the server's process) left its verdict pending
+        for good; at start-up Spider Lab runs it again, and only once."""
+        sid, now = "1128-kc0001", time.time()
+        self.ctx.db.add_session({"id": sid, "provider": "codex", "model": "x", "project": "lab", "title": "Formalization: Q-001 · C1",
+                                 "status": "idle", "relation": "verify", "target": "lab:lab:Q-001", "verdict": "pending",
+                                 "created": now, "updated": now, "archived": 0})
+        self.m.emit(sid, "assistant", {"text": "Formalized part of C1.\n\nVERDICT: inconclusive"})
+        self.m.emit(sid, "system", {"text": f"{self.m.KERNEL_START} (clean build, #print axioms)."})
+        ran = []
+        entry = {"claim": "Q-001:C1", "scope": "part", "part": "the base case", "theorem": "Lab.t", "module": "Lab.A",
+                 "ok": True, "axioms": ["propext"], "problems": []}
+        self.m.kernel_check = lambda s, pid, only=None: ran.append(s["id"]) or {"ok": True, "entries": [entry], "problems": [], "log": ""}
+        self.assertEqual(self.m.resume_kernel_checks(), [sid])
+        await self.until(lambda: self.ctx.db.session(sid)["verdict"] == "confirmed")
+        self.assertEqual(ran, [sid])
+        self.assertIn("running it again", " ".join(e["data"].get("text") or "" for e in self.ctx.db.events(sid)))
+        self.assertEqual(self.m.resume_kernel_checks(), [])  # it has its verdict now
+
+    async def test_kernel_check_memory_failure_is_retried_not_a_proof_failure(self):
+        """A kernel check whose build ran out of memory or time is run again (one at a time), and if it still can't
+        finish its verdict is inconclusive, never "problems found"; the summary says which commit it checked."""
+        sid, now = "1128-kc0002", time.time()
+        self.ctx.db.add_session({"id": sid, "provider": "codex", "model": "x", "project": "lab", "title": "Formalization: Q-001 · C1",
+                                 "status": "idle", "relation": "verify", "target": "lab:lab:Q-001", "verdict": None,
+                                 "created": now, "updated": now, "archived": 0})
+        self.m.emit(sid, "assistant", {"text": "Formalized C1.\n\nVERDICT: confirmed"})
+        entry = {"claim": "Q-001:C1", "scope": "full", "theorem": "Lab.t", "module": "Lab.A", "axioms": None}
+        oom = {"ok": False, "resource": True, "commit": "0123456789abcdef", "dirty": False, "problems": [], "log": "",
+               "entries": [{**entry, "ok": False, "problems": ["the build stopped for want of memory or time (exit 1), not because of a proof; see the log"]}]}
+        good = {"ok": True, "resource": False, "commit": "0123456789abcdef", "dirty": False, "problems": [], "log": "",
+                "entries": [{**entry, "ok": True, "axioms": ["propext"], "problems": []}]}
+        runs = [oom, good]
+        self.m.KERNEL_RETRY = (1,)
+        self.m.kernel_check = lambda s, pid, only=None: runs.pop(0)
+        self.m._lab_check_done(self.ctx.db.session(sid))
+        await self.until(lambda: self.ctx.db.session(sid)["verdict"] == "confirmed")
+        text = " ".join(e["data"].get("text") or "" for e in self.ctx.db.events(sid))
+        self.assertIn("tries again", text)
+        self.assertIn("Checked commit 0123456789ab", text)
+        sid2 = "1128-kc0003"
+        self.ctx.db.add_session({"id": sid2, "provider": "codex", "model": "x", "project": "lab", "title": "Formalization: Q-001 · C1",
+                                 "status": "idle", "relation": "verify", "target": "lab:lab:Q-001", "verdict": None,
+                                 "created": now, "updated": now, "archived": 0})
+        self.m.emit(sid2, "assistant", {"text": "Formalized C1.\n\nVERDICT: confirmed"})
+        self.m.kernel_check = lambda s, pid, only=None: oom
+        self.m._lab_check_done(self.ctx.db.session(sid2))
+        await self.until(lambda: self.ctx.db.session(sid2)["verdict"] == "inconclusive", timeout=15)
+        self.assertIn("NOT COMPLETED", " ".join(e["data"].get("text") or "" for e in self.ctx.db.events(sid2)))
+        # a formalization whose turn ended on a wake-up of its own (its Lean run isn't done) hasn't handed back: no kernel
+        # check until a turn ends with no job of its own pending (2026-11-29: 18 checks in a morning, each a clean build)
+        sid3, ran = "1129-kc0004", []
+        self.ctx.db.add_session({"id": sid3, "provider": "codex", "model": "x", "project": "lab", "title": "Formalization: Q-001 · C1",
+                                 "status": "idle", "relation": "verify", "target": "lab:lab:Q-001", "verdict": None,
+                                 "created": now, "updated": now, "archived": 0})
+        self.ctx.db.update_session(sid3, wake=[{"id": "W-1", "text": "inspect stage 28", "at": time.time() + 600}])
+        self.m.kernel_check = lambda s, pid, only=None: ran.append(s["id"]) or good
+        self.m._lab_check_done(self.ctx.db.session(sid3))
+        await asyncio.sleep(0.2)
+        self.assertEqual((ran, self.ctx.db.session(sid3)["verdict"]), ([], None))
+        self.assertNotIn(self.m.KERNEL_START, " ".join(e["data"].get("text") or "" for e in self.ctx.db.events(sid3)))
+        self.ctx.db.update_session(sid3, wake=[{"id": "W-2", "text": "daily look", "at": time.time() + 600, "every": 86400}])
+        self.m._lab_check_done(self.ctx.db.session(sid3))  # a recurring rule isn't a job of its own: it hands back
+        await self.until(lambda: self.ctx.db.session(sid3)["verdict"] == "confirmed")
+        self.assertEqual(ran, [sid3])
+
     async def test_formal_rules(self):
         """The kernel check's rules that don't need Lean: what counts as cheating in a source (prose doesn't), the pins,
         the registry of formalized claims, and how a claim's three verification axes are read."""
         from mc import formal
         from mc.labs import claim_axes, formal_gate
         qs = [{"id": "Q-9", "axes": {"C1": {"formal": "part"}, "C2": {"formal": "registered"}}}]
-        self.assertEqual(formal_gate({"claims": ["Q-9:C1"]}, qs), [])  # a stated part counts
-        self.assertEqual([g.split(" ")[0] for g in formal_gate({"claims": ["Q-9:C1", "Q-9:C2"]}, qs)], ["Q-9:C2"])  # listed isn't checked
+        self.assertIn("only in parts", formal_gate({"claims": ["Q-9:C1"]}, qs)[0])  # parts aren't the theorem
+        self.assertEqual(formal_gate({"claims": ["Q-9:C1"], "formal_exception": "the planar drawing step: no Mathlib planarity"}, qs), [])
+        qs[0]["axes"]["C3"] = {"formal": "full"}
+        self.assertEqual(formal_gate({"claims": ["Q-9:C3"]}, qs), [])
+        self.assertEqual([g.split(" ")[0] for g in formal_gate({"claims": ["Q-9:C1", "Q-9:C2"]}, qs)], ["Q-9:C1", "Q-9:C2"])  # listed isn't checked
         self.assertEqual(formal_gate({"claims": ["Q-9:C2"], "formal_exception": "planarity isn't in Mathlib"}, qs), [])  # the director weighs it
         src = ('/- a sorry in a block comment /- nested -/ still a comment -/\n-- and admit in a line comment\n'
                'def s := "sorry inside a string"\ntheorem t : 1 = 1 := rfl\n')
@@ -1124,6 +1909,53 @@ class MCTest(unittest.IsolatedAsyncioTestCase):
         r = formal.check(self.tmp, wt, {"lean-toolchain": b"leanprover/lean4:v4.99.0"})
         self.assertEqual(r["entries"][0]["problems"], ["module Lab.A has no file"])
         self.assertIn("Kernel check: FAILED.", formal.summary(r))
+        # a build that couldn't allocate memory is a resource failure, not a proof failure; the whole log is kept
+        (wt / "lean" / "Lab").mkdir()
+        (wt / "lean" / "Lab" / "A.lean").write_text("theorem t : 1 = 1 := rfl\n")
+        from unittest import mock
+        with mock.patch("mc.formal._run", return_value=(1, "error: Lab/A.lean:1:0: failed to allocate 631832 bytes for file 'x.olean'")):
+            r = formal.check(self.tmp, wt, {"lean-toolchain": b"leanprover/lean4:v4.99.0"}, log_file=self.tmp / "klogs" / "k.log")
+        self.assertTrue(r["resource"])
+        self.assertIn("memory or time", r["entries"][0]["problems"][0])
+        self.assertIn("failed to allocate", (self.tmp / "klogs" / "k.log").read_text(encoding="utf-8"))
+        # (2026-11-29) a ".gz" log is written compressed, with the same content
+        with mock.patch("mc.formal._run", return_value=(1, "error: Lab/A.lean:1:0: failed to allocate 631832 bytes for file 'x.olean'")):
+            r2 = formal.check(self.tmp, wt, {"lean-toolchain": b"leanprover/lean4:v4.99.0"}, log_file=self.tmp / "klogs" / "k.log.gz")
+        import gzip
+        self.assertEqual(r2["log_file"], str(self.tmp / "klogs" / "k.log.gz"))
+        self.assertEqual(gzip.decompress((self.tmp / "klogs" / "k.log.gz").read_bytes()).decode("utf-8"),
+                         (self.tmp / "klogs" / "k.log").read_text(encoding="utf-8"))
+        # (2026-11-29) a streamed run: all of it reaches the log, only the tail stays in memory, and a memory-failure line
+        # that scrolled out of the tail still comes back; a run past its time limit is killed and reads as a resource stop
+        import sys
+        sink = formal._Log(self.tmp / "klogs" / "s.log.gz", "head\n")
+        code, out = formal._run([sys.executable, "-c", "print('error: failed to allocate 8 bytes')\nfor _ in range(5000): print('x' * 99)"],
+                                self.tmp, 60, sink=sink)
+        sink.close()
+        self.assertEqual(code, 0)
+        self.assertLess(len(out), formal.TAIL + 200)
+        self.assertTrue(out.startswith("error: failed to allocate"))
+        body = gzip.decompress((self.tmp / "klogs" / "s.log.gz").read_bytes()).decode("utf-8")
+        self.assertTrue(body.startswith("head\nerror: failed to allocate"))
+        self.assertEqual(body.count("x" * 99), 5000)
+        code, out = formal._run([sys.executable, "-c", "import time; print('start', flush=True); time.sleep(30)"], self.tmp, 2,
+                                sink=formal._Log(None, ""))
+        self.assertEqual(code, 124)
+        self.assertTrue(formal.RESOURCE_RE.search(out))
+        self.assertTrue(formal.summary(r).startswith("Kernel check: NOT COMPLETED"))
+        with mock.patch("mc.formal._run", return_value=(1, "error: Lab/A.lean:3:2: unknown identifier 'foo'")):
+            r = formal.check(self.tmp, wt, {"lean-toolchain": b"leanprover/lean4:v4.99.0"})
+        self.assertFalse(r["resource"])
+        self.assertTrue(formal.summary(r).startswith("Kernel check: FAILED."))
+        # (2026-11-28 review) Lean exiting with an error fails the axiom check, even when it printed the axioms it found
+        (wt / "lean" / ".lake").mkdir(exist_ok=True)  # a real build makes it; the probe file goes there
+        probe = lambda args, *a, **k: (1, "'Lab.A.t' depends on axioms: [propext]\nerror: unexpected token") if "env" in args else (0, "")
+        with mock.patch("mc.formal._run", side_effect=probe):
+            r = formal.check(self.tmp, wt, {"lean-toolchain": b"leanprover/lean4:v4.99.0"})
+        self.assertEqual(r["entries"][0]["problems"], ["the axiom check exited 1: see the log"])
+        self.assertFalse(r["ok"])
+        with mock.patch("mc.formal._run", side_effect=lambda args, *a, **k: (0, "'Lab.A.t' depends on axioms: [propext]") if "env" in args else (0, "")):
+            self.assertTrue(formal.check(self.tmp, wt, {"lean-toolchain": b"leanprover/lean4:v4.99.0"})["ok"])
         q = {"id": "Q-9", "standing": "reviewed", "sections": {"Claims": "C1: a\nC2: b\nC3: c",
              "Verification": "- C1: adversarial audit by Fable, confirmed\n- C2: evidence reproduction, confirmed\n"
                              "- C2: formalization (Lean kernel check), confirmed\n- C3: audit planned"}}
@@ -1275,6 +2107,390 @@ class MCTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ws["available"])
         page = await c.get("/")
         self.assertEqual(page.status, 200)
+
+    async def test_page_classic_fallback_and_cheap_rereads(self):
+        """The redesigned page at /, the page from before the 2026-11-29 redesign at /classic with its own scripts, both
+        under the CSP; a lab's big reads answer 304 to a page that already holds them; the Compute poll reuses a recent
+        reading instead of waiting a second for a new one, and polls that arrive together share one reading."""
+        import re
+        c = self.client
+        for path in ("/", "/classic", "/classic/"):
+            r = await c.get(path)
+            self.assertEqual(r.status, 200, path)
+            self.assertIn("script-src 'self'", r.headers.get("Content-Security-Policy", ""), path)
+        old = await (await c.get("/classic")).text()
+        for a in ("/classic/static/app.js", "/classic/static/lab.js", "/classic/static/app.css"):
+            self.assertIn(a, old)
+            self.assertEqual((await c.get(a)).status, 200, a)
+        new = await (await c.get("/")).text()
+        self.assertNotIn("/classic/static/", new)
+        names = re.findall(r'(?:src|href)="(/static/[^"]+)"', new)
+        self.assertTrue(any(n.endswith(".js") for n in names) and any(n.endswith(".css") for n in names))
+        for n in names:  # everything the new page loads is served
+            self.assertEqual((await c.get(n)).status, 200, n)
+        self.assertEqual((await c.get("/sw.js")).status, 200)
+        await c.post("/api/login", json={"token": self.ctx.cfg.token()})
+        r = await c.get("/api/labs/lab")
+        tag, body = r.headers.get("ETag"), await r.json()
+        self.assertTrue(tag)
+        self.assertEqual((await c.get("/api/labs/lab", headers={"If-None-Match": tag})).status, 304)
+        r = await c.get("/api/labs/lab", headers={"If-None-Match": '"something-else"'})
+        self.assertEqual((r.status, await r.json()), (200, body))
+        comp, calls = self.ctx.compute, []
+
+        def fake_read():
+            calls.append(1)
+            time.sleep(0.2)
+            return {"available": True, "reading": len(calls)}
+        comp._read, comp._status = fake_read, (0.0, None)
+        a, b = await asyncio.gather(c.get("/api/compute"), c.get("/api/compute"))
+        self.assertEqual(((await a.json())["reading"], (await b.json())["reading"], len(calls)), (1, 1, 1))
+        self.assertEqual(((await (await c.get("/api/compute")).json())["reading"], len(calls)), (1, 1))  # fresh: reused
+        comp._status = (time.time() - 6, comp._status[1])  # a few seconds old: answered at once, refreshed behind
+        self.assertEqual((await (await c.get("/api/compute")).json())["reading"], 1)
+        await self.until(lambda: comp._status[1]["reading"] == 2)
+        self.assertEqual(len(calls), 2)
+
+    # ---- lab management and the platform's limits (mc/manage.py) ------------------------------------------------
+    def browser(self) -> dict:
+        """The director's browser: his session secret as the cookie, same-origin fetch headers."""
+        return {"Cookie": f"mc_session={self.ctx.cfg.director_secret()}", "Sec-Fetch-Site": "same-origin", "Sec-Fetch-Mode": "cors", "X-MC": "1"}
+
+    async def test_limits_change_live_and_safely(self):
+        """A limit takes effect at once (no restart), a bad value is refused with nothing written, each change keeps a
+        dated backup and a new research-records context row, and only the director's browser can change them."""
+        c, cfg, m = self.client, self.ctx.cfg, self.m
+        tok = {"Authorization": f"Bearer {cfg.token()}", "X-MC": "1"}
+        view = await (await c.get("/api/limits", headers=tok)).json()
+        row = {x["key"]: x for x in view["limits"]}
+        self.assertEqual((row["pace.hard_stop.claude"]["value"], row["gates.disk_gb"]["value"], row["autopilot.max_concurrent"]["value"]), (80, 20, 2))
+        r = await c.post("/api/limits", json={"changes": {"pace.ahead_allowed.claude": 10}}, headers=tok)
+        self.assertEqual(r.status, 403)  # the token (agents can read it) can't change limits
+        now = time.time()
+        self.ctx.db.set_usage("claude", {"info": {"status": "allowed", "rate_limit_type": "seven_day", "utilization": 0.74, "resets_at": now + 4.4 * 86400}})
+        before = cfg.file.read_text(encoding="utf-8")
+        r = await c.post("/api/limits", json={"changes": {"pace.hard_stop.claude": 150, "gates.disk_gb": 5}}, headers=self.browser())
+        self.assertEqual(r.status, 400)
+        self.assertIn("pace.hard_stop.claude", (await r.json())["fields"])
+        self.assertEqual(cfg.file.read_text(encoding="utf-8"), before)  # nothing written, the good value included
+        self.assertEqual(m.gate_value("disk_gb"), 20)
+        r = await c.post("/api/limits", json={"changes": {"pace.ahead_allowed.claude": 50}}, headers=self.browser())
+        self.assertEqual(r.status, 200)
+        self.assertEqual(m.pace()["claude"]["state"], "on")  # 37 points ahead, 50 allowed
+        contexts = len(self.ctx.db.rows("contexts"))
+        r = await c.post("/api/limits", json={"changes": {"pace.ahead_allowed.claude": 0, "pace.hard_stop.codex": 85, "gates.disk_gb": 5,
+                                                          "start_trouble.fails": 3, "autopilot.max_concurrent": 4}}, headers=self.browser())
+        self.assertEqual(r.status, 200)
+        self.assertEqual(m.pace()["claude"]["state"], "over")  # lowering the tolerance holds Claude's steps at once
+        self.assertEqual((m.hard_stop("codex"), m.hard_stop("claude"), m.gate_value("disk_gb"), m._trouble()[0]), (85, 80, 5, 3))
+        self.assertEqual(m.availability("lab")["max_concurrent"], 4)
+        raw = json.loads(cfg.file.read_text(encoding="utf-8"))
+        self.assertEqual((raw["pace"]["hard_stop"], raw["pace"]["ahead_allowed"]["claude"]), ({"codex": 85}, 0))
+        self.assertGreaterEqual(len(list((cfg.dir / "config-backups").glob("config-*.json"))), 2)
+        self.assertEqual(len(self.ctx.db.rows("contexts")), contexts + 1)  # the policy change is in the records at once
+        r = await c.post("/api/limits", json={"changes": {"advisor.model": "bad model!", "lab_checks.audit.provider": "gemini"}}, headers=self.browser())
+        self.assertEqual(set((await r.json())["fields"]), {"advisor.model", "lab_checks.audit.provider"})
+        await c.post("/api/limits", json={"changes": {"gates.disk_gb": None}}, headers=self.browser())  # back to the default
+        self.assertEqual(m.gate_value("disk_gb"), 20)
+
+    def _research_repo(self, name: str) -> Path:
+        """Existing research elsewhere on the director's machine: a repository with content on `main`."""
+        src = self.tmp / name
+        src.mkdir()
+        git(src, "init", "-q", "-b", "main")
+        (src / "model.py").write_text("# a lattice predator-prey model\n")
+        (src / "results").mkdir()
+        (src / "results" / "sweep-01.csv").write_text("corridor,amplitude\n0.1,1.0\n0.4,0.5\n")
+        git(src, "add", "-A")
+        git(src, "commit", "-qm", "first sweep")
+        return src
+
+    def _steward_pushes_registry(self, origin: str, branch: str = "lab"):
+        """What the steward does on bootstrap (simulated: the stand-in agents don't write files): build lab/ on its own
+        branch from the research and push it."""
+        w = self.tmp / f"steward-{int(time.time() * 1000)}"
+        git(self.tmp, "clone", "-q", origin, str(w))
+        git(w, "checkout", "-q", "-b", branch)
+        (w / "lab" / "questions").mkdir(parents=True)
+        (w / "lab" / "LAB.md").write_text("---\nname: Ecology Lab\ndiscipline: computational ecology\nobjective: Measure how habitat "
+                                          "fragmentation changes predator-prey cycles.\nstages: [framing, modelling, simulation, validation, publication]\n---\n"
+                                          "Simulated landscapes; every claim tied to its sweep.\n")
+        (w / "lab" / "questions" / "Q-001.md").write_text(
+            "---\nid: Q-001\ntitle: Do corridors damp predator-prey cycles?\nfield: Population dynamics\ndirection: Fragmentation\n"
+            "priority: primary\nstage: simulation\nstanding: preliminary\nnext_milestone: Run the 40-landscape sweep\nupdated: 2026-11-29\n"
+            "evidence:\n  - \"supports: First sweep | results/sweep-01.csv\"\n---\n## Milestones\n1. [done] Build the lattice model\n"
+            "2. [next] Run the 40-landscape sweep\n\n## Claims\nC1: In the lattice model, corridor density above 0.3 halves the cycle amplitude.\n\n"
+            "## Claim standing\nC1: preliminary\n\n## Statement\nCorridor density damps cycles.\n\n## Executive\nWe test whether corridors damp cycles.\n")
+        (w / "lab" / "inbox.md").write_text("## [open] Approve the initial research plan?\n**What specifically are you asking me to approve?** "
+                                            "One primary direction (Q-001) and its sweep.\n**Why do you recommend it?** The model is built.\n")
+        git(w, "add", "-A")
+        git(w, "commit", "-qm", "lab: registry")
+        git(w, "push", "-q", "origin", branch)
+
+    async def test_lab_onboarding_import_lifecycle(self):
+        """A third lab from an unrelated discipline, imported from research already on the machine: checked first, created
+        all or nothing (a failure keeps nothing), starting paused with its source untouched; the steward bootstraps it from
+        the charter; while paused nothing dispatches and its steward doesn't wake; resumed, its queued step starts; its
+        verification methods hold; its steps reach the research records and its claims the claim history; its settings
+        change live; archived and unarchived with nothing lost. Every change is the director's only."""
+        c, cfg, m, db = self.client, self.ctx.cfg, self.m, self.ctx.db
+        src = self._research_repo("ecology-src")
+        head = git(src, "rev-parse", "HEAD").strip()
+        form = {"identity": {"name": "Ecology Lab", "id": "ecology", "discipline": "computational ecology",
+                             "objective": "Measure how habitat fragmentation changes predator-prey cycles in simulated landscapes.",
+                             "description": "Spatial predator-prey models.", "directions": "Corridors and cycle amplitude\nPatch size thresholds"},
+                "repository": {"mode": "import", "url": str(src)},
+                "methodology": {"stages": "framing, modelling, simulation, validation, publication",
+                                "methods": ["derivation", "audit", "reproduction"], "evidence": "Every claim names its sweep and seed."},
+                "resources": {"max_concurrent": 1}}
+        tok = {"Authorization": f"Bearer {cfg.token()}", "X-MC": "1"}
+        self.assertEqual((await c.post("/api/onboard", json=form, headers=tok)).status, 403)
+        r = await c.post("/api/onboard/check", json={"identity": {"name": "", "objective": "short"}, "repository": {"mode": "import", "url": str(self.tmp / "nope")},
+                                                     "methodology": {"stages": "one"}}, headers=self.browser())
+        self.assertEqual(r.status, 400)
+        self.assertTrue({"name", "objective", "url", "stages", "discipline"} <= set((await r.json())["fields"]))
+        r = await c.post("/api/onboard/check", json=form, headers=self.browser())
+        self.assertEqual(((await r.json())["plan"]["repo"]["base"]), "main")
+        # a failure while saving: nothing is kept (no clone, no project folder, no config)
+        real_edit = cfg.edit
+
+        def broken(*a, **k):
+            raise OSError("disk full")
+        cfg.edit = broken
+        r = await c.post("/api/onboard", json=form, headers=self.browser())
+        cfg.edit = real_edit
+        self.assertEqual(r.status, 502)
+        self.assertIn("Nothing was kept", (await r.json())["error"])
+        self.assertFalse((cfg.dir / "repos" / "ecology-src").exists() or (cfg.dir / "projects" / "ecology").exists() or "ecology" in cfg.projects)
+        r = await c.post("/api/onboard", json=form, headers=self.browser())
+        self.assertEqual(r.status, 200, await r.text())
+        lab = cfg.projects["ecology"]["lab"]
+        self.assertEqual((lab["paused"], lab["branch"], lab["methods"], lab["max_concurrent"]), (True, "lab", ["derivation", "audit", "reproduction"], 1))
+        self.assertNotIn("ecology", (cfg.get("autopilot") or {}).get("labs") or [])
+        self.assertTrue((cfg.dir / "repos" / "ecology-src" / ".git").exists())
+        self.assertEqual((git(src, "rev-parse", "HEAD").strip(), git(src, "branch", "--format=%(refname:short)").split(),
+                          git(src, "status", "--porcelain")), (head, ["main"], ""))  # the imported research untouched
+        self.assertIn("Corridors and cycle amplitude", (cfg.dir / "projects" / "ecology" / "PROJECT.md").read_text(encoding="utf-8"))
+        d = await (await c.get("/api/labs/ecology", headers=tok)).json()
+        self.assertEqual((d["available"], d["state"], d["methods"]), (False, "paused", ["derivation", "audit", "reproduction"]))
+        # the steward: from the director's click, briefed with the charter, proposing the plan as an inbox decision
+        r = await c.post("/api/labs/ecology/steward", json={"provider": "claude"}, headers=tok)
+        sid = (await r.json())["session"]
+        brief = db.events(sid)[0]["data"]["text"]
+        self.assertIn("initial research plan", brief)
+        self.assertIn("learns computational ecology", brief)
+
+        def settled():  # the stand-in agent asks to edit a file when its brief says "edit": approve, as the director would
+            for a in [x for x in db.approvals() if x["session"] == sid]:
+                m.resolve(a["id"], "accept")
+            return db.session(sid)["status"] == "idle"
+        await self.until(settled, 20)
+        self._steward_pushes_registry(str(src))
+        await c.post("/api/labs/ecology/refresh", headers=tok)
+        d = await (await c.get("/api/labs/ecology", headers=tok)).json()
+        self.assertTrue(d["available"])
+        self.assertEqual([q["id"] for q in d["questions"]], ["Q-001"])
+        # paused: a queued step waits, the steward's weekly update doesn't wake it
+        q = m.queue_from_steward(sid, self.ctx.labs, "task", "Q-001", "Run the 40-landscape sweep with five seeds", why="the next milestone",
+                                 done_when="the sweep's CSV committed")["queued"]
+        with self.assertRaises(ValueError):  # not among this lab's verification methods
+            m.queue_from_steward(sid, self.ctx.labs, "check", "Q-001", "formalize C1", mode="formalization")
+        chk = m.queue_from_steward(sid, self.ctx.labs, "check", "Q-001", "re-run the first sweep", mode="reproduction")["queued"]
+        self.assertIn("paused", m.gate("ecology"))
+        await m.dispatch(self.ctx.labs)
+        self.assertEqual(m.step(q["id"])["status"], "queued")
+        rules = db.session(sid)["wake"]
+        db.update_session(sid, wake=[{**rules[0], "at": time.time() - 5}])
+        n = len(db.events(sid))
+        await m.check_wakes()
+        self.assertEqual(len(db.events(sid)), n)  # held while paused
+        # resumed: the director's explicit switch; the step starts, the steward's update wakes
+        self.assertEqual((await c.post("/api/labs/ecology/running", json={"on": True}, headers=tok)).status, 403)
+        r = await c.post("/api/labs/ecology/running", json={"on": True}, headers=self.browser())
+        self.assertEqual((await r.json())["state"], "autonomous")
+        self.assertIn("ecology", cfg["autopilot"]["labs"])
+        await m.dispatch(self.ctx.labs)
+        started = m.step(q["id"])
+        self.assertEqual(started["status"], "started")
+        self.assertEqual(db.session(started["session"])["target"], "lab:ecology:Q-001")
+        self.assertEqual(m.step(chk["id"])["status"], "queued")  # one at a time: the lab's own cap
+        await m.check_wakes()
+        await self.until(lambda: len(db.events(sid)) > n)
+        # handed back and closed with its evidence: the records and the claim history have the lab
+        await self.until(lambda: db.session(started["session"])["status"] == "idle")
+        m._to_review(started["session"], "handed back")
+        m.resolve_step(q["id"], "done", evidence="results/sweep-01.csv", note="sweep committed", by="director", pid="ecology")
+        from mc import improve
+        improve.sync(m)
+        improve.claims_sync(m)
+        self.assertTrue(any(r["lab"] == "ecology" for r in db.steps()))
+        self.assertTrue(db.rows("claim_snapshots", "lab = ?", ("ecology",)))
+        # settings: live, validated, the director's
+        r = await c.post("/api/labs/ecology/settings", json={"changes": {"methods": ["statement"]}}, headers=self.browser())
+        self.assertEqual(r.status, 400)
+        r = await c.post("/api/labs/ecology/settings", json={"changes": {"max_concurrent": 2, "discipline": "spatial ecology",
+                                                                          "checks": {"audit": {"provider": "codex", "model": "gpt-6.2-astra"}}}}, headers=self.browser())
+        v = await r.json()
+        self.assertEqual((v["own"]["max_concurrent"], v["own"]["discipline"]), (2, "spatial ecology"))
+        self.assertEqual(m.lab_checks("ecology", "audit"), {"provider": "codex", "model": "gpt-6.2-astra"})
+        self.assertEqual(m.availability("ecology")["max_concurrent"], 2)
+        # archived: out of the lists, nothing runs, nothing lost; back, paused
+        r = await c.post("/api/labs/ecology/archive", json={"archived": True}, headers=self.browser())
+        self.assertEqual((await r.json())["state"], "archived")
+        self.assertNotIn("ecology", [x["id"] for x in (await (await c.get("/api/labs", headers=tok)).json())["labs"]])
+        every = (await (await c.get("/api/labs?all=1", headers=tok)).json())["labs"]
+        self.assertTrue(next(x for x in every if x["id"] == "ecology")["archived"])
+        self.assertNotIn("ecology", cfg["autopilot"]["labs"])
+        self.assertTrue((cfg.dir / "repos" / "ecology-src" / ".git").exists() and db.session(sid) and any(r["lab"] == "ecology" for r in db.steps()))
+        r = await c.post("/api/labs/ecology/archive", json={"archived": False}, headers=self.browser())
+        self.assertEqual((await r.json())["state"], "paused")
+        self.assertEqual(git(src, "rev-parse", "main").strip(), head)  # the research branch never written
+
+    async def test_lab_onboarding_new_repository(self):
+        """A lab with a new research repository: a local repository with a local bare origin under Spider Lab's home (no
+        API keys: a GitHub remote is the director's own later step), its first commit on main, the registry branch free."""
+        c, cfg = self.client, self.ctx.cfg
+        form = {"identity": {"name": "Historical Linguistics", "discipline": "historical linguistics",
+                             "objective": "Reconstruct sound changes between attested stages of a language family."},
+                "repository": {"mode": "new"}, "methodology": {}, "resources": {}}
+        r = await c.post("/api/onboard", json=form, headers=self.browser())
+        out = await r.json()
+        self.assertEqual((r.status, out.get("lab"), out.get("repo"), out.get("mode")), (200, "historical-linguistics", "historical-linguistics-research", "new"), out)
+        origin = cfg.dir / "origins" / "historical-linguistics-research.git"
+        self.assertTrue((origin / "HEAD").exists())
+        self.assertIn("Historical Linguistics", git(cfg.dir / "repos" / out["repo"], "show", "origin/main:README.md"))
+        self.assertEqual(cfg.projects["historical-linguistics"]["lab"]["methods"], ["derivation", "audit", "reproduction"])
+        r = await c.post("/api/onboard", json=form, headers=self.browser())  # the same lab twice: refused, nothing changed
+        self.assertEqual(r.status, 400)
+        self.assertIn("id", (await r.json())["fields"])
+
+    async def test_providers_recommended_not_required(self):
+        """Both providers are recommended, neither is required. With one set up: every default runs on it with a note in
+        the step's history; a step naming the other's model is held, with the reason; independent checks are same-family
+        audits, marked in the title, the brief, the recorded verdict, the steward's record and the publication dialog;
+        the advisor runs on either (on Codex: a read-only thread with the advisor's own tools); a routing experiment takes
+        no steps. With both set up, nothing changes."""
+        from mc import advisor as adv, agent_tools, improve
+        from mc.core import SAME_FAMILY, SAME_FAMILY_NOTE
+        labs, m, cfg, db = self.ctx.labs, self.m, self.ctx.cfg, self.ctx.db
+        work = self.tmp / "pw"
+        git(self.tmp, "clone", "-q", str(self.tmp / "proj.git"), str(work))
+        (work / "lab" / "questions").mkdir(parents=True)
+        (work / "lab" / "publications").mkdir(parents=True)
+        (work / "lab" / "LAB.md").write_text("---\nname: Test Lab\nobjective: Settle Q-001.\n---\nOverview.\n")
+        for qid in ("Q-001", "Q-002"):
+            (work / "lab" / "questions" / f"{qid}.md").write_text(
+                f"---\nid: {qid}\ntitle: Question {qid}\npriority: primary\nstage: proof\nstanding: written\n---\n"
+                "## Claims\nC1: It holds.\n\n## Statement\nIt holds.\n")
+        (work / "lab" / "publications" / "result.md").write_text("---\ntitle: It holds\nkind: result\nstatus: draft\nclaims: [Q-001:C1]\n---\n"
+                                                                 "## Public text\nIt holds.\n")
+        git(work, "add", "-A"); git(work, "commit", "-qm", "lab"); git(work, "push", "-q", "origin", "main")
+        self.ctx.projects.clone("proj")
+        prov = cfg.data["providers"]
+
+        def only(name):  # "claude", "codex", or None for both
+            prov["codex"]["enabled"], prov["claude"]["enabled"] = name in (None, "codex"), name in (None, "claude")
+        run = lambda *a, **k: {x: m.step_runner("lab", *a, **k)[x] for x in ("provider", "model", "same_family", "held")}  # noqa: E731
+        q1 = next(q for q in labs.read("lab")["questions"] if q["id"] == "Q-001")
+
+        # both set up: exactly as before
+        self.assertEqual(m.providers_on(), ["codex", "claude"])
+        self.assertEqual(run("task", "Q-001"), {"provider": "codex", "model": None, "same_family": False, "held": None})
+        self.assertEqual(run("check", "Q-001", "audit"), {"provider": "claude", "model": "claude-fable-5-1", "same_family": False, "held": None})
+        self.assertEqual(m.default_provider("claude"), ("claude", ""))
+        st = (await m.start_steward("lab", labs, "codex"))["session"]
+        await self.until(lambda: self.status(st) == "idle")
+
+        # Claude only
+        only("claude")
+        self.assertEqual(m.providers_on(), ["claude"])
+        r = m.step_runner("lab", "task", "Q-001")
+        self.assertEqual((r["provider"], r["model"], r["same_family"], r["held"]), ("claude", None, False, None))
+        self.assertIn("ChatGPT isn't set up on this installation, so it runs on Claude", r["note"])
+        self.assertEqual(run("check", "Q-001", "audit"), {"provider": "claude", "model": "claude-fable-5-1", "same_family": True, "held": None})
+        it = m.queue_from_steward(st, labs, "task", "Q-001", "Write the section")["queued"]
+        self.assertEqual(m.item_block("lab", it, q1, gate=False)[:2], (None, "claude"))
+        named = m.queue_from_steward(st, labs, "task", "Q-002", "A proof consult", model="gpt-6.2-astra")["queued"]
+        why = m.item_block("lab", named, next(q for q in labs.read("lab")["questions"] if q["id"] == "Q-002"), gate=False)[0]
+        self.assertIn("it names gpt-6.2-astra, a ChatGPT model, and ChatGPT isn't set up", why)
+        with self.assertRaises(ValueError):
+            await m.start_item(named["id"], labs, by="director")  # held: the director's Start now says why, too
+        sid = (await m.start_item(it["id"], labs, by="director"))["session"]
+        self.assertEqual(db.session(sid)["provider"], "claude")
+        self.assertTrue(any(e["data"].get("provider_note") for e in db.events(sid) if e["kind"] == "system"))
+        started = next(h for h in next(i for i in m.queue("lab") if i["id"] == it["id"])["history"] if h["status"] == "started")
+        self.assertIn("runs on Claude", started["provider_note"])
+        chk = (await m.lab_check("lab", labs, "Q-001", "audit", focus="C1"))["session"]
+        s = db.session(chk)
+        self.assertEqual((s["provider"], s["model"]), ("claude", "claude-fable-5-1"))
+        self.assertIn(SAME_FAMILY, s["title"])
+        self.assertIn(SAME_FAMILY_NOTE, db.events(chk)[0]["data"]["text"])  # the brief
+        await self.until(lambda: any(e["kind"] == "verdict" for e in db.events(chk)))
+        v = next(e for e in db.events(chk) if e["kind"] == "verdict")
+        self.assertTrue(v["data"]["same_family"])
+        self.assertIn(SAME_FAMILY, v["data"]["text"])
+        await self.until(lambda: any(f"This was a {SAME_FAMILY}" in (e["data"].get("text") or "") for e in db.events(st) if e["kind"] == "user"))
+        lab = await (await self.client.get("/api/labs/lab", headers={"Authorization": f"Bearer {cfg.token()}", "X-MC": "1"})).json()
+        pub = next(p for p in lab["publications"] if p["slug"] == "result")
+        self.assertEqual(pub["same_family"], [s["title"]])  # the publication dialog names it
+        # an experiment whose lever needs both plans takes no steps with one
+        exp = improve.create(db, {"title": "Route to headroom", "hypothesis": "h", "lever": "routing", "unit": "step",
+                                  "eligible": {"kinds": ["task"], "loads": ["tokens", "both"]},
+                                  "arms": [{"name": "control", "description": "c"}, {"name": "treatment", "description": "t"}],
+                                  "primary": {"metric": "first_pass", "kind": "non-inferiority", "margin": -0.10, "assumed_rate": 0.85},
+                                  "min_per_arm": 12, "max_days": 21})
+        step = {"lab": "lab", "question": "Q-1", "kind": "task", "load": "tokens", "by": st, "provider": "claude", "text": "write it", "id": "one00001"}
+        improve.apply(m, step)
+        self.assertNotIn("arms", step)
+        self.assertEqual(db.rows("assignments", "experiment = ?", (exp["id"],)), [])
+
+        # Codex only
+        only("codex")
+        self.assertEqual(m.providers_on(), ["codex"])
+        r = m.step_runner("lab", "check", "Q-001", "audit")
+        self.assertEqual((r["provider"], r["model"], r["same_family"], r["held"]), ("codex", None, True, None))
+        self.assertIn("Claude isn't set up on this installation, so it runs on ChatGPT", r["note"])
+        self.assertIn("it names claude-fable-5-1, a Claude model", run("check", "Q-001", "audit", model="claude-fable-5-1")["held"])
+        self.assertEqual(m.default_provider("claude")[0], "codex")  # the steward's default
+        a = await m.ask_advisor("How are the labs doing?")
+        self.assertEqual((a["provider"], a["mode"], a["model"]), ("codex", "read-only", None))
+        params = m.providers["codex"]._thread_params(db.session(a["id"]))
+        self.assertEqual(params["sandbox"], "read-only")
+        self.assertEqual([t["name"] for t in params["dynamicTools"]], adv.NAMES)
+        self.assertIs(agent_tools.runner(m, a["id"]), adv.run)
+        self.assertIs(agent_tools.runner(m, st), agent_tools.run)
+        await self.until(lambda: self.status(a["id"]) == "idle")
+        self.assertTrue(any(e["data"].get("provider_note") for e in db.events(a["id"]) if e["kind"] == "system"))
+
+        # both again: the routing experiment takes steps once more, and checks are cross-family
+        only(None)
+        self.m.pace = lambda: {"claude": {"state": "on", "ahead": 12.0}, "codex": {"state": "under", "ahead": -9.0}}
+        for i in range(30):
+            step = {"lab": "lab", "question": f"Q-{i}", "kind": "task", "load": "tokens", "by": st, "provider": "claude", "text": "write it", "id": f"two{i:05d}"}
+            improve.apply(m, step)
+        del self.m.pace
+        self.assertTrue(db.rows("assignments", "experiment = ?", (exp["id"],)))
+        self.assertEqual(run("check", "Q-001", "audit")["same_family"], False)
+
+    async def test_compute_desk_is_optional_and_portable(self):
+        """The compute desk with nothing configured shows this machine and nothing else; `jobs` names the labs' local jobs
+        (`math_jobs`, the older name, still the math lab's), and a launch or stop script runs natively on each OS."""
+        from mc import compute
+        c = self.ctx.compute
+        self.ctx.cfg.data["compute"] = {}
+        st = c.status()
+        self.assertEqual((st["jobs"], st["worker"]["configured"], st["worker"]["running"]), ([], False, False))
+        self.ctx.cfg.data["compute"] = {"jobs": [{"name": "sweep", "lab": "lab", "dir": str(self.tmp), "match": "no-such-process-xyz"}]}
+        self.assertEqual([(j["name"], j["lab"]) for j in c.status()["jobs"]], [("sweep", "lab")])
+        self.ctx.cfg.data["compute"] = {"math_jobs": [{"name": "search", "dir": str(self.tmp), "match": "no-such-process-xyz"}]}
+        self.assertEqual([(j["name"], j["lab"]) for j in c.status()["jobs"]], [("search", "math")])
+        self.assertEqual(compute._command("stop.ps1")[0], "powershell" if sys.platform == "win32" else compute.shutil.which("pwsh") or "pwsh")
+        if sys.platform == "win32":
+            self.assertEqual(compute._command("go.cmd"), ["cmd", "/c", "go.cmd"])
+        else:
+            self.assertEqual(compute._command(str(self.tmp / "go.sh")), ["sh", str(self.tmp / "go.sh")])
+        with self.assertRaises(ValueError):
+            c.act("worker_start")  # nothing configured: a plain refusal, nothing launched
 
 
 if __name__ == "__main__":

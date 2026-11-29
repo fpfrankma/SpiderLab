@@ -76,9 +76,9 @@ function renderLab() {
     <div class="obj"><div class="eyebrow">${esc(L.discipline || "Research")} · objective</div><div class="obj-t">${md(L.objective || "—")}</div></div>
     <section id="lab-dec"><h2 class="lab-h">Decisions for you${open.length ? ` <span class="count">${open.length}</span>` : ""}</h2>
       ${open.length ? open.map((i, k) => decisionCard(i, k, sent[i.title], open.length, ((d.work || {}).decision_holds || {})[i.title])).join("") : '<p class="empty">Nothing needs your decision.</p>'}</section>
+    <section id="lab-dirs"><h2 class="lab-h">Research directions</h2><div class="dirs">${active.map((q) => directionCard(q, stages, d)).join("") || '<p class="empty">No active directions.</p>'}</div>
+      ${active.length ? `<p class="tiny muted legend"><span class="lb warn">not yet verified</span> preliminary to written · <span class="lb rev">reviewed</span> one independent reader · <span class="lb ok">independently verified</span> reproduced, formalized or confirmed outside. Open: <b>●</b> running · <b>↩</b> handed back · <b>○</b> queued · <b>◇</b> needed before publication.</p>` : ""}</section>
     ${workCard(d)}
-    <section><h2 class="lab-h">Research directions</h2><div class="qgrid">${active.map((q) => qcard(q, stages)).join("") || '<p class="empty">No active directions.</p>'}</div></section>
-    ${findings(active)}
     ${publications(d)}
     ${d.briefing ? briefingBlock(d) : ""}
     <section><details class="fold" data-k="lab-registry" ${openPref("lab-registry", false)}><summary><h2 class="lab-h">Backlog and registry <span class="count">${rest.length}</span>${chev}</h2></summary>${registryTree(rest)}</details></section>
@@ -107,13 +107,22 @@ function glanceHtml(d, active) {
   const cpu = jobs.map((j) => `${esc(j.name)}${j.cpu_h != null && j.cap_cpu_hours ? ` (${Math.round(100 * j.cpu_h / j.cap_cpu_hours)}% of its budget)` : ""}`);
   const you = [open.length ? `<a href="#" data-goto-dec>${n(open.length, "decision")}</a>` : "", pubs.length ? `<a href="#" data-goto-pubs>${n(pubs.length, "publication")} ready to review</a>` : "",
     held.length ? `${held.length} held step${held.length > 1 ? "s" : ""}` : ""].filter(Boolean);
-  const nextMs = active.map((x) => x.next_milestone).find(Boolean);
+  // what stands in the way, operationally: steps that failed lately, blocked ones, a shut gate, a plan its steps wait on,
+  // registry checks. (What stands in the way mathematically is on each direction below.)
+  const day = Date.now() / 1000 - 86400;
+  const failed = q.filter((i) => i.status === "failed" && (i.closed || 0) > day), blocked = q.filter((i) => i.status === "blocked");
+  const over = Object.entries(a.providers || {}).filter(([, v]) => v.state === "over").map(([p]) => PROV_NAME[p] || p);
+  const issues = (d.audit || []).length;
+  const att = [failed.length ? `<a href="#" data-goto-closed>${n(failed.length, "step")} failed in the last day</a>` : "",
+    blocked.length ? `${n(blocked.length, "step")} blocked` : "", a.gate && !queued.length ? `new starts held: ${esc(why(a.gate))}` : "",
+    over.length ? `${over.join(" and ")} ahead of ${over.length > 1 ? "their" : "its"} even weekly pace, so ${over.length > 1 ? "their" : "its"} steps wait` : "",
+    issues ? `<a href="#lab-status">${n(issues, "registry issue")}</a>` : ""].filter(Boolean);
   const room = !queued.length && (w.starving || []).length ? `${w.starving.join(" and ")} ${w.starving.length > 1 ? "have" : "has"} room for more work; the steward is asked to queue some.` : "";
   return `<div class="glance ${cls}"><div class="gl-state"><span class="lamp ${cls === "dim" ? "off" : cls}"><i></i></span><b>${word}</b><span>${esc(line)}</span></div>
     ${cpu.length ? `<div class="gl-row"><span class="gl-k">Computing</span><span>${cpu.join(" · ")}</span></div>` : ""}
     <div class="gl-row"><span class="gl-k">Needs you</span><span>${you.join(" · ") || "nothing"}</span></div>
-    ${w.idle_report ? `<div class="gl-row"><span class="gl-k">Steward</span><span>${esc(w.idle_report.text || "nothing worthwhile left to queue")}</span></div>`
-      : nextMs ? `<div class="gl-row"><span class="gl-k">Next</span><span>${esc(String(nextMs).replace(/\s*\(.*?\)\s*$/, ""))}</span></div>` : ""}
+    ${att.length ? `<div class="gl-row warn"><span class="gl-k">In the way</span><span>${att.join(" · ")}</span></div>` : ""}
+    ${w.idle_report ? `<div class="gl-row"><span class="gl-k">Steward</span><span>${esc(w.idle_report.text || "nothing worthwhile left to queue")}</span></div>` : ""}
     ${room ? `<div class="gl-row"><span class="gl-k">Room</span><span>${esc(room)}</span></div>` : ""}</div>`;
 }
 
@@ -240,9 +249,9 @@ function claimsOf(q) {
 function axesHtml(a) {
   if (!a) return "";
   const m = (on, label, title) => `<span class="ax ${on ? "on" : ""}" title="${esc(title)}">${on ? "✓" : "·"} ${label}</span>`;
-  const f = a.formal, ft = f === "full" ? "Lean ✓" : f === "part" ? "Lean, part" : f === "registered" ? "Lean, listed" : "Lean";
+  const f = a.formal, ft = f === "full" ? "Lean" : f === "part" ? "Lean: parts only" : f === "registered" ? "Lean, listed" : "Lean";
   return `<span class="axes">${m(a.informal, "proof checked", "an independent derivation or adversarial audit completed")}${m(a.computational, "re-run", "its computations reproduced independently")}`
-    + `<span class="ax ${f === "full" || f === "part" ? "on" : ""}" title="kernel-checked in Lean 4 + Mathlib and statement-audited (formal-claims.json)">${f === "full" || f === "part" ? "✓" : "·"} ${ft}</span></span>`;
+    + `<span class="ax ${f === "full" ? "on" : f === "part" ? "part" : ""}" title="${f === "part" ? "some named parts are kernel-checked in Lean; the claim as a whole is not" : "kernel-checked in Lean 4 + Mathlib and statement-audited (formal-claims.json)"}">${f === "full" ? "✓" : f === "part" ? "◐" : "·"} ${ft}</span></span>`;
 }
 function claimRow(c, q) {
   const [cls, tier] = TIER(c.st), tag = q ? "a" : "div";
@@ -250,19 +259,15 @@ function claimRow(c, q) {
     <span class="grow"><span class="qid">${q ? esc(q.id) + " " : ""}${esc(c.id)}</span> ${esc(plain(c.text)).slice(0, 240)}${c.by ? `<span class="tiny muted"> · verified by ${esc(c.by)}</span>` : ""}
     ${axesHtml(((q || LAB.data[LAB.cur]?.questions?.find((x) => x.id === LAB.q) || {}).axes || {})[c.id])}</span></${tag}>`;
 }
-function findings(active) {
-  const rows = active.flatMap((q) => claimsOf(q).map((c) => claimRow(c, q)));
-  if (!rows.length) return "";
-  return `<section><h2 class="lab-h">Findings and their standing</h2><div class="findings">${rows.join("")}</div>
-    <p class="tiny muted legend"><span class="lb warn">not yet verified</span> preliminary to written · <span class="lb rev">reviewed</span> one independent reader · <span class="lb ok">independently verified</span> reproduced, formalized or confirmed outside. Novelty is assessed per question, with its date.</p></section>`;
-}
-
 // Publications: results the steward prepared for the director to publish. A result or note goes to the public GitHub
 // repository from here, once Spider Lab's checks pass and the director confirms; the post on X and any note to a
 // paper's authors open pre-filled for the director to send themselves. Agents never publish, post or write to anyone.
 function publications(d) {
   const ps = d.publications || [], named = new Set(ps.flatMap((p) => [].concat(p.claims || []).map(String)));
-  const cands = (d.questions || []).flatMap((q) => claimsOf(q).filter((c) => ["reviewed", "reproduced", "formalized", "external"].includes(c.st) && !named.has(`${q.id}:${c.id}`)).map((c) => ({ ...c, q })));
+  // verified claims with no record yet: offered on their direction's card ("Draft it"), and listed here only for
+  // questions that aren't an active direction (so nothing is shown twice)
+  const activeIds = new Set((d.questions || []).filter((q) => ACTIVE.includes(prio(q))).map((q) => q.id));
+  const cands = (d.questions || []).filter((q) => !activeIds.has(q.id)).flatMap((q) => claimsOf(q).filter((c) => ["reviewed", "reproduced", "formalized", "external"].includes(c.st) && !named.has(`${q.id}:${c.id}`)).map((c) => ({ ...c, q })));
   if (!ps.length && !cands.length) return "";
   const card = (p) => {
     const kind = String(p.kind || "result").toLowerCase(), isPublic = ["result", "note"].includes(kind), st = String(p.status || "draft").toLowerCase();
@@ -275,7 +280,7 @@ function publications(d) {
         : `<button class="small primary" data-publish="${esc(p.slug)}" ${(p.gate || []).length || !d.publish_to ? "disabled" : ""}>Publish to GitHub…</button>`)
       : (note ? `<a class="small btnlink" href="mailto:${esc(p.author_email || "")}?subject=${encodeURIComponent(p.title || "")}&body=${encodeURIComponent(note)}">Draft the email</a>` : "");
     const checks = !isPublic || st === "published" ? "" : (p.gate || []).length
-      ? `<ul class="gate">${p.gate.map((g) => `<li>${esc(g)}</li>`).join("")}</ul>`
+      ? `<ul class="gate">${gateLines(p.gate).map((g) => `<li>${esc(g)}</li>`).join("")}</ul>`
       : `<div class="small gate-ok">Clears the checks: every claim reviewed or better and verified; novelty checked ${esc(String(p.novelty_checked || ""))}.</div>`;
     return `<div class="pubcard ${st}"><div class="row"><span class="lb ${st === "published" ? "ok" : st === "ready" ? "rev" : "dim"}">${esc(st)}</span>
         <span class="tiny muted">${esc(isPublic ? kind : kind + " · private, to the authors")}</span></div>
@@ -299,6 +304,7 @@ function publishDialog(slug) {
     <p class="small">This goes public on GitHub (<strong>${esc(d.publish_to)}</strong>), exactly as below, with ${(p.files || []).length} file${(p.files || []).length === 1 ? "" : "s"}. Withdrawing later removes it from the repository, but copies and git history may persist.</p>
     <div class="md pubpreview">${md(p.preview || "")}</div>
     ${(p.files || []).length ? `<div class="tiny muted">Files: ${p.files.map(esc).join(", ")}</div>` : ""}
+    ${String(p.formal_exception || "").trim() ? `<div class="small gate"><b>Not formalized in Lean</b> (the record's formal_exception): ${esc(String(p.formal_exception).trim())}</div>` : ""}
     ${(p.sections || {}).Post ? `<div class="tiny muted">The post you can send afterwards: “${esc(String(p.sections.Post).trim())}”</div>` : ""}
     <label class="small"><input type="checkbox" name="read"> I've read what goes public above, files included</label>
     <label class="small"><input type="checkbox" name="authors"> The authors whose work this concerns have been told, or it isn't needed</label>
@@ -310,7 +316,7 @@ function publishDialog(slug) {
     const go = e.target.querySelector("button[type=submit]");
     if (go.disabled) return;  // one click publishes once
     go.disabled = true; go.textContent = "Publishing…";
-    const r = await act(() => api(`/api/labs/${LAB.cur}/publish`, { slug, authors_ok: true }), "Published");
+    const r = await act(() => api(`/api/labs/${LAB.cur}/publish`, { slug, authors_ok: true, manifest: p.manifest }), "Published");
     $("#dlg").close();
     if (r && r.url) window.open(r.url, "_blank", "noopener");
   };
@@ -383,15 +389,58 @@ function explain(q) {
   const s = q.sections || {};
   return s[LAB.level] || s.Executive || s["Plain English"] || s["Non-specialist"] || s.Technical || s.Statement || "";
 }
-function qcard(q, stages) {
-  const p = String(q.priority || "").toLowerCase();
-  return `<div class="qcard ${p === "primary" ? "primary" : ""}" data-q="${esc(q.id)}"><div class="row">${["primary", "secondary"].includes(p) ? `<span class="lb ${p === "primary" ? "ok" : ""}">${p}</span>` : ""}<span class="qid">${esc(q.id)}</span><span class="tiny muted">${esc([q.field, q.direction].filter(Boolean).join(" › "))}</span></div>
-    <div class="qt"${MORPH.on && q.id === LAB.lastQ ? ' style="view-transition-name:hero"' : ""}>${esc(q.title || q.id)}</div>${pipeline(q.stage, stages)}<div class="row">${badges(q)}</div>
+// The publication gate's messages, with the per-claim Lean line said once for all the claims it names.
+function gateLines(list) {
+  const LEAN = /^(.+?) isn't formalized in Lean yet: this lab formalizes before publishing.*$/, out = [], lean = [];
+  for (const g of list || []) {
+    for (const part of String(g).split(/;\s+(?=[\w-]+:C\d+ isn't formalized)/)) {
+      const m = part.match(LEAN);
+      if (m) lean.push(m[1].replace(/^.*?:\s*(?=[\w-]+:C\d+$)/, "")); else out.push(part);
+    }
+  }
+  if (lean.length) out.push(`not formalized in Lean yet: ${[...new Set(lean)].join(", ")} (this lab formalizes before publishing, unless the record says why it can't be)`);
+  return out.map((g) => g.replace(/^publication record: marked draft: the steward marks it ready$/, "publication record is still a draft (the steward marks it ready)"));
+}
+const firstSentence = (t, max = 150) => { t = plain(String(t || "")).replace(/\s+/g, " ").trim(); const m = t.match(/^(.{60,}?[.;])(\s|$)/);
+  t = m && m[1].length <= max ? m[1] : t; return t.length > max ? t.slice(0, t.lastIndexOf(" ", max - 1) > 40 ? t.lastIndexOf(" ", max - 1) : max - 1) + "…" : t; };
+// One research direction, the mathematics only: what it is after, what is established (each claim's standing and how it
+// was checked), and what is open, which is the obligations its running and queued steps advance (each step's own `why`,
+// said once) and what publication still needs. The steps themselves, with their controls, are under Work.
+function directionCard(q, stages, d) {
+  const p = prio(q), w = d.work || {}, road = (w.road || []).find((r) => r.question === q.id);
+  const named = new Set((d.publications || []).flatMap((x) => [].concat(x.claims || []).map(String)));
+  const ORDER = { started: 0, interrupted: 0, review: 1, queued: 2, held: 3 }, MARK = ["●", "↩", "○", "‖"], WORD = ["running", "handed back", "queued", "held"];
+  const obl = new Map();
+  for (const i of (w.queue || []).filter((i) => i.question === q.id && i.status in ORDER)) {
+    const k = String(i.why || "").trim() || firstSentence(i.text, 120), s = ORDER[i.status];
+    const o = obl.get(k) || { k, s, n: 0, wait: "" };
+    o.n++; o.s = Math.min(o.s, s); if (i.status === "queued" && i.block && /your decision/.test(i.block)) o.wait = "waits on your decision";
+    obl.set(k, o);
+  }
+  const oblRows = [...obl.values()].sort((a, b) => a.s - b.s);
+  let pubLeft = road && !road.published ? gateLines(road.steps.filter((s) => !s.ok && !s.optional).map((s) => s.text)) : [];
+  if (pubLeft.some((t) => /^(not )?formalized in Lean( yet)? ?[(:]/.test(t) && !/^not formalized in Lean yet: /.test(t))) pubLeft = pubLeft.filter((t) => !/^not formalized in Lean yet: /.test(t));
+  const claims = claimsOf(q).map((c) => {
+    const [cls, tier] = TIER(c.st), ax = (q.axes || {})[c.id];
+    return `<div class="cl"><span class="lb ${cls}" title="${esc(tier)}${c.by ? " · verified by " + esc(c.by) : ""}">${esc(c.st || "—")}</span>
+      <span class="cl-b"><span class="qid">${esc(c.id)}</span> <span title="${esc(plain(c.text))}">${esc(firstSentence(c.text, 160))}</span> ${axesHtml(ax)}</span></div>`;
+  }).join("");
+  const unrecorded = claimsOf(q).filter((c) => ["reviewed", "reproduced", "formalized", "external"].includes(c.st) && !named.has(`${q.id}:${c.id}`)).map((c) => c.id);
+  const stale = q.updated && (Date.now() - Date.parse(q.updated)) > 36 * 3600 * 1000;
+  return `<article class="dir ${p === "primary" ? "primary" : ""}" data-q="${esc(q.id)}">
+    <div class="row dir-top">${["primary", "secondary"].includes(p) ? `<span class="lb ${p === "primary" ? "ok" : ""}">${p}</span>` : ""}<span class="qid">${esc(q.id)}</span><span class="tiny muted">${esc([q.field, q.direction].filter(Boolean).join(" › "))}</span></div>
+    <div class="qt"${MORPH.on && q.id === LAB.lastQ ? ' style="view-transition-name:hero"' : ""}><span>${esc(q.title || q.id)}</span></div>
+    ${pipeline(q.stage, stages)}<div class="row">${badges(q)}</div>
     <div class="md small qx">${md(String(explain(q)).split("\n\n")[0])}</div>
-    ${milestoneLine(q)}
-    ${q.next_milestone ? `<div class="small"><span class="muted">Next milestone ›</span> ${esc(q.next_milestone)}</div>` : ""}
-    ${q.obstacle ? `<div class="small"><span class="muted">Obstacle ›</span> ${esc(q.obstacle)}</div>` : ""}
-    </div>`;
+    ${claims ? `<div class="dir-k">Established</div><div class="cls">${claims}</div>` : ""}
+    <div class="dir-k">Open</div>
+    <div class="obl">${oblRows.map((o) => `<div class="ob s${o.s}"><span class="ob-m" title="${WORD[o.s]}">${MARK[o.s]}</span><span>${esc(o.k)}${o.n > 1 ? ` <span class="tiny muted">· ${o.n} steps</span>` : ""}${o.wait ? ` <span class="tiny warn">· ${o.wait}</span>` : ""}</span></div>`).join("")
+      || `<div class="ob"><span class="ob-m">·</span><span class="muted">No steps running or queued on it.</span></div>`}
+      ${pubLeft.map((t) => `<div class="ob pub"><span class="ob-m" title="before publication">◇</span><span>${esc(t.replace(/^./, (c) => c.toUpperCase()))}</span></div>`).join("")}
+      ${unrecorded.length ? `<div class="ob pub"><span class="ob-m" title="before publication">◇</span><span>${esc(unrecorded.join(", "))} ${unrecorded.length > 1 ? "are" : "is"} reviewed or better with no publication record <button class="small ghost" data-pubask="${esc(unrecorded.map((c) => q.id + ":" + c).join(", "))}">Ask the steward to draft ${unrecorded.length > 1 ? "them" : "it"}</button></span></div>` : ""}
+      ${q.obstacle ? `<div class="ob obst"><span class="ob-m" title="the registry's obstacle">!</span><span>${esc(q.obstacle)}</span></div>` : ""}</div>
+    <div class="tiny muted dir-foot">${milestoneLine(q).replace(/<[^>]+>/g, "")}${q.next_milestone ? `${milestoneLine(q) ? " · " : ""}next milestone: ${esc(q.next_milestone)}` : ""}${stale ? ` · registry entry from ${esc(q.updated)}` : ""}</div>
+  </article>`;
 }
 // Milestones are counted, never turned into a percentage.
 function milestoneLine(q) {
@@ -648,16 +697,20 @@ function workCard(d) {
   const w = d.work; if (!w) return "";
   const a = w.availability || {}, qs = d.questions || [], qOf = (id) => qs.find((q) => q.id === id) || {};
   const av = (cls, label, sub) => `<div class="av ${cls}"><b>${esc(label)}</b><span>${esc(sub)}</span></div>`;
+  const what = (i) => i.kind === "check" ? `${{ derivation: "Blind derivation", audit: "Adversarial audit", reproduction: "Reproduction", formalization: "Formalization", statement: "Statement audit" }[i.mode] || "Check"}` : "Task";
+  // a step's row says what it is for (its `why`), the steward's full brief one tap away
+  const brief = (i) => i.text || i.done_when ? `<details class="wk-brief"><summary>Brief${i.done_when ? " · done when" : ""}</summary>${i.text ? `<div>${esc(i.text)}</div>` : ""}${i.done_when ? `<div><b>Done when</b> ${esc(i.done_when)}</div>` : ""}</details>` : "";
   const chips = [];
-  if (a.enabled) chips.push(av(a.launches.frees ? "warn" : "ok", `${Math.max(0, a.launches.cap - a.launches.used)} of ${a.launches.cap} starts left today`,
-    a.launches.frees ? `next frees ${hhmm(a.launches.frees)}` : `${a.running} of ${a.max_concurrent} at once running`));
+  // (a daily cap of a thousand or more is no cap: only the at-once limit is worth a chip then)
+  if (a.enabled) chips.push(a.launches.cap >= 1000 ? av(a.running >= a.max_concurrent ? "warn" : "ok", `${a.running} of ${a.max_concurrent} running`, "at once · no daily cap")
+    : av(a.launches.frees ? "warn" : "ok", `${Math.max(0, a.launches.cap - a.launches.used)} of ${a.launches.cap} starts left today`,
+      a.launches.frees ? `next frees ${hhmm(a.launches.frees)}` : `${a.running} of ${a.max_concurrent} at once running`));
   for (const [p, v] of Object.entries(a.providers || {})) chips.push(v.state === "unknown"
     ? (v.cap ? av(v.today >= v.cap ? "warn" : "dim", PROV_NAME[p] || p, `${Math.max(0, v.cap - v.today)} of ${v.cap} starts left today (weekly use not reported)`)
       : av("dim", PROV_NAME[p] || p, `${v.today} started today, no cap · weekly use not reported`))
     : av(v.state === "over" ? "warn" : v.state === "under" ? "ok" : "dim", `${PROV_NAME[p] || p}: ${Math.round(v.used)}% of the week`,
       v.state === "over" ? `ahead of the even ${Math.round(v.target)}%: its steps wait` : v.state === "under" ? `under the even ${Math.round(v.target)}%: room to spare` : `on the even ${Math.round(v.target)}%`));
-  if (a.fable) chips.push(!a.fable.cap ? av("ok", "Fable", `${a.fable.used} run${a.fable.used === 1 ? "" : "s"} today · no daily cap`)
-    : av(a.fable.used >= a.fable.cap ? "warn" : "ok", "Fable", a.fable.used >= a.fable.cap ? `used today · frees ${hhmm(a.fable.frees)}` : `${a.fable.cap - a.fable.used} of ${a.fable.cap} left today`));
+  if (a.fable && a.fable.cap) chips.push(av(a.fable.used >= a.fable.cap ? "warn" : "ok", "Fable", a.fable.used >= a.fable.cap ? `used today · frees ${hhmm(a.fable.frees)}` : `${a.fable.cap - a.fable.used} of ${a.fable.cap} left today`));
   const room = a.cpu_room || {};
   if (a.cpu) chips.push(av(room.free != null && room.free < 2 ? "warn" : "ok", `CPU ${Math.round(a.cpu.load)}%`,
     room.free != null ? `about ${room.free} of ${a.cpu.cpus} cores free · ${a.cpu.reserve} kept for math` : `${a.cpu.reserve} of ${a.cpu.cpus} cores kept for math`));
@@ -667,10 +720,10 @@ function workCard(d) {
   const run = [...S.sessions.values()].filter((s) => s.project === LAB.cur && !s.archived && busy(s) && !["steward", "tutor", "review"].includes(s.relation)
     && s.id !== (d.steward || {}).id);
   const qid = (s) => String(s.target || "").split(":")[2] || "";
-  const runRows = run.map((s) => { const q = qOf(qid(s)), [dc, dt] = disp(s);
+  const runRows = run.map((s) => { const [dc, dt] = disp(s);
     const item = (w.queue || []).find((i) => i.session === s.id && i.status === "started");
-    return `<a href="#" class="wk wk-run" data-open="${esc(s.id)}"><span class="sdot st-${esc(dc)}"></span><span class="wk-b"><span class="wk-t">${item ? loadBadge(item.load) + " " : ""}${esc(s.title)}</span>
-      <span class="wk-meta"><b class="wk-doing">${esc(item && item.doing ? item.doing : dt)}</b> · ${esc(provShort(s))} · started ${sinceT(s.created)}${qid(s) ? ` · ${esc(qid(s))}${q.stage ? " " + esc(q.stage) : ""}` : ""}${item ? " · step " + esc(item.id) : ""}</span></span></a>`; });
+    return `<a href="#" class="wk wk-run" data-open="${esc(s.id)}"><span class="sdot st-${esc(dc)}"></span><span class="wk-b"><span class="wk-t" title="${esc(s.title)}">${item ? `<span class="lb dim">${esc(what(item))}</span> ` : ""}${esc(item && item.why ? item.why : s.title)}</span>
+      <span class="wk-meta"><b class="wk-doing">${esc(item && item.doing ? item.doing : dt)}</b> · ${esc(provShort(s))} · started ${sinceT(s.created)}${qid(s) ? ` · ${esc(qid(s))}` : ""}${item ? " · step " + esc(item.id) : ""}</span></span></a>`; });
   for (const j of ((a.cpu || {}).jobs || []).filter((j) => j.running)) {
     const pct = j.cpu_h != null && j.cap_cpu_hours ? Math.round(100 * j.cpu_h / j.cap_cpu_hours) : null;
     runRows.push(`<div class="wk wk-run"><span class="sdot st-running"></span><span class="wk-b"><span class="wk-t">${loadBadge("cpu")} ${esc(j.name)}</span>
@@ -678,7 +731,7 @@ function workCard(d) {
   }
   // a step's first sentence on the row (the steward's full brief is in its history and the title tooltip)
   const short = (t) => { t = String(t || "").trim(); const m = t.match(/^([\s\S]{20,180}?[.;:])(\s|$)/); return m ? m[1] : t.length > 180 ? t.slice(0, 177) + "…" : t; };
-  const stepT = (i) => `<span title="${esc(i.text || "")}">${esc(short(i.text) || "as the plan says")}</span>`;
+  const stepT = (i) => `<span title="${esc(i.text || "")}">${esc(String(i.why || "").trim() || short(i.text) || "as the plan says")}</span>`;
   // started steps whose session isn't among the busy ones (it errored, or sits idle about to hand back)
   for (const i of (w.queue || []).filter((i) => i.status === "started" && !run.some((s) => s.id === i.session))) {
     runRows.push(`<a href="#" class="wk wk-run" data-open="${esc(i.session || "")}"><span class="sdot st-${/stopped|gone/.test(i.doing || "") ? "error" : "idle"}"></span><span class="wk-b"><span class="wk-t">${loadBadge(i.load)} ${stepT(i)}</span>
@@ -696,17 +749,18 @@ function workCard(d) {
   const firstGo = waiting.find((i) => i.status === "queued" && !i.block);
   const stId = (d.steward || {}).id;
   const who = (by) => by === "director" ? "you" : by === "mission control" ? "Spider Lab" : by && by === stId ? "steward" : by ? "an agent" : "";
-  const what = (i) => i.kind === "check" ? `${{ derivation: "Blind derivation", audit: "Adversarial audit", reproduction: "Reproduction", formalization: "Formalization", statement: "Statement audit" }[i.mode] || "Check"}` : "Task";
-  const runsOn = (i) => i.run_model ? i.run_model.replace(/^claude-/, "").replace(/-\d+(-\d+)*$/, "") .replace(/^./, (c) => c.toUpperCase()) : PROV_NAME[i.run_provider] || i.run_provider || "";
+  const runsOn = (i) => i.run_model ? modelName(i.run_model) : PROV_NAME[i.run_provider] || i.run_provider || "";
   const STEP = /your decision|comes after|waits for step|steps this week/;
-  const wRows = waiting.map((i, k) => { const q = qOf(i.question);
+  const byId = Object.fromEntries((w.queue || []).map((i) => [i.id, i]));
+  const shortBlock = (b) => String(b || "").replace(/waits for step ([0-9a-f]{8}) \(.*\) to be done/i, (m, id) => `waits for step ${id}${(byId[id] || {}).why ? ` (${byId[id].why})` : ""}`);
+  const wRows = waiting.map((i, k) => {
     const why = i.status === "held" ? `<div class="wk-why">Held${i.note ? `: ${esc(i.note)}` : " by you"}</div>`
       : !i.block ? `<div class="wk-why go">${i !== firstGo ? "Ready; waits its turn" : a.gate ? "Next in line" : "Starts within two minutes"}</div>`
-      : `<div class="wk-why warn">${STEP.test(i.block) ? esc(i.block.replace(/^./, (c) => c.toUpperCase())) : "Waiting: " + esc(i.block)}</div>`;
+      : `<div class="wk-why warn">${STEP.test(i.block) ? esc(shortBlock(i.block).replace(/^./, (c) => c.toUpperCase())) : "Waiting: " + esc(i.block)}</div>`;
     return `<div class="wk ${i.status === "held" ? "held" : ""}"><span class="wk-n">${k + 1}</span><span class="wk-b">
       <span class="wk-t"><span class="lb dim">${esc(what(i))}</span> ${loadBadge(i.load, i.id)} ${stepT(i)}</span>
-      <span class="wk-meta"><a href="#" class="qid" data-q="${esc(i.question)}">${esc(i.question)}</a>${q.stage ? " · " + esc(q.stage) : ""} · step ${esc(i.id)} · on ${esc(runsOn(i))}${who(i.by) ? " · queued by " + who(i.by) : ""} ${sinceT(i.added)}</span>
-      ${i.why || i.done_when ? `<span class="wk-meta">${i.why ? "For " + esc(i.why) : ""}${i.why && i.done_when ? " · " : ""}${i.done_when ? "done when " + esc(i.done_when) : ""}</span>` : ""}${why}</span>
+      <span class="wk-meta"><a href="#" class="qid" data-q="${esc(i.question)}">${esc(i.question)}</a> · step ${esc(i.id)} · on ${esc(runsOn(i))}${who(i.by) ? " · queued by " + who(i.by) : ""} ${sinceT(i.added)}</span>
+      ${why}${brief(i)}</span>
       <span class="wk-btns"><button class="small ghost" data-work="up" data-id="${esc(i.id)}" aria-label="Move up" ${k ? "" : "disabled"}>▲</button><button class="small ghost" data-work="down" data-id="${esc(i.id)}" aria-label="Move down" ${k < waiting.length - 1 ? "" : "disabled"}>▼</button>
         <button class="small ghost" data-work="${i.status === "held" ? "resume" : "hold"}" data-id="${esc(i.id)}">${i.status === "held" ? "Resume" : "Hold"}</button>
         ${i.kind === "task" ? `<button class="small ghost" data-work="provider" data-provider="${i.run_provider === "claude" ? "codex" : "claude"}" data-id="${esc(i.id)}" title="Run it on the other plan">On ${i.run_provider === "claude" ? "ChatGPT" : "Claude"}</button>` : ""}
@@ -715,7 +769,7 @@ function workCard(d) {
   // handed back: an agent stopped; the steward closes the step with its evidence (or you do)
   const review = (w.queue || []).filter((i) => i.status === "review");
   const revRows = review.map((i) => `<div class="wk review"><span class="wk-n">↩</span><span class="wk-b"><span class="wk-t"><span class="lb dim">${esc(what(i))}</span> ${stepT(i)}</span>
-      <span class="wk-meta"><a href="#" class="qid" data-q="${esc(i.question)}">${esc(i.question)}</a> · step ${esc(i.id)} · handed back ${i.finished ? sinceT(i.finished) : ""}${i.session ? ` · <a href="#" data-open="${esc(i.session)}">its report</a>` : ""} · the steward closes it with its evidence</span></span>
+      <span class="wk-meta"><a href="#" class="qid" data-q="${esc(i.question)}">${esc(i.question)}</a> · step ${esc(i.id)} · handed back ${i.finished ? sinceT(i.finished) : ""}${i.session ? ` · <a href="#" data-open="${esc(i.session)}">its report</a>` : ""} · the steward closes it with its evidence</span>${brief(i)}</span>
       <span class="wk-btns"><button class="small ghost" data-work="done" data-id="${esc(i.id)}">Done…</button><button class="small ghost" data-work="failed" data-id="${esc(i.id)}">Failed…</button><button class="small ghost" data-work="reopen" data-id="${esc(i.id)}">Reopen</button></span></div>`);
   const idle = (w.idle || []).map((x) => `<div class="wk-flag"><b>${esc(x.question)}</b> has nothing running or queued${x.hours ? ` (quiet ${x.hours} h)` : ""} and waits on no decision. The steward is asked to queue its next steps.</div>`);
   // closed: every step's outcome, evidence and history (kept two weeks here, then archived, never deleted)
@@ -729,20 +783,19 @@ function workCard(d) {
         ${(i.history || []).map((h) => `<div><span class="tiny muted">${when(h.ts)}</span> ${esc(h.status)}${h.by ? " · " + esc(who(h.by)) : ""}${h.note ? ": " + esc(h.note) : ""}</div>`).join("")}
         <div>${(i.sessions || [i.session]).filter(Boolean).map((x) => `<a href="#" data-open="${esc(x)}">session ${esc(x)}</a>`).join(" · ")}
         ${i.status !== "cancelled" ? ` <button class="small ghost" data-work="reopen" data-id="${esc(i.id)}">Reopen</button>` : ""}</div></div></details>`; });
-  const road = (w.road || []).map((r) => `<div class="road"><div class="road-h"><a href="#" class="qid" data-q="${esc(r.question)}">${esc(r.question)}</a> ${esc(r.title)}
-      ${r.ready ? '<span class="lb ok">ready for you</span>' : ""}</div>
-      ${r.steps.map((s) => `<div class="road-s ${s.ok ? "ok" : s.optional ? "opt" : "open"}"><span class="road-m">${s.ok ? "✓" : s.optional ? "○" : "•"}</span><span>${esc(s.text)}${s.optional && !s.ok ? ' <span class="tiny muted">(strengthens it)</span>' : ""}</span></div>`).join("")}
-      <div class="road-s you"><span class="road-m">→</span><span>${r.published ? "Published" : r.ready ? '<a href="#" data-goto-pubs>Review and publish it</a> from Publications' : "Then you review the record and publish it to GitHub"}</span></div></div>`);
-  return `<section class="work"><div class="board-head"><h2 class="lab-h">Work</h2><span class="tiny muted">toward publication, running, next in order</span></div>
-    ${road.length ? `<h3 class="wk-h">Toward publication</h3><div class="roads">${road.join("")}</div>` : ""}
+  // the queue in order: the first few in full, the rest one tap away (what to accomplish and what's in the way is on the
+  // directions above; how far each claim is from publication too)
+  const SHOW = 5, more = wRows.length - SHOW;
+  const nFailed = closed.filter((i) => i.status === "failed" && (i.closed || 0) > Date.now() / 1000 - 86400).length;
+  return `<section class="work" id="lab-work"><div class="board-head"><h2 class="lab-h">Work</h2><span class="tiny muted">running, handed back, next in order</span><span class="grow"></span>${reasonPick('id="work-reason" class="small" aria-label="Why, for your next change (optional)"')}</div>
     <div class="avail">${chips.join("")}</div>
     <h3 class="wk-h">Running <span class="count">${runRows.length}</span></h3>${runRows.join("") || '<div class="empty">Nothing running.</div>'}
     ${revRows.length ? `<h3 class="wk-h">Handed back <span class="count">${revRows.length}</span></h3>${revRows.join("")}` : ""}
     <h3 class="wk-h">Up next <span class="count">${waiting.length}</span></h3>${idle.join("")}
-    ${w.idle_report ? `<div class="wk-flag idle-cap">The steward reports nothing worthwhile and authorized left to queue (${sinceT(w.idle_report.ts)})${w.idle_report.text ? ": " + esc(w.idle_report.text) : "."}</div>` : ""}
     ${a.gate && (waiting.length || !a.enabled) ? `<div class="wk-flag">Nothing new starts yet: ${esc(a.gate)}.</div>` : ""}
-    ${wRows.join("") || '<div class="empty">Nothing queued. The steward adds the plan’s next steps here; Spider Lab starts them in this order whenever the limits allow.</div>'}
-    ${closedRows.length ? `<details class="fold" data-k="work-done" ${openPref("work-done", false)}><summary><h3 class="wk-h">Closed <span class="count">${closedRows.length}</span>${chev}</h3></summary>${closedRows.join("")}</details>` : ""}</section>`;
+    ${wRows.slice(0, SHOW).join("") || `<div class="empty">Nothing queued.${w.idle_report ? "" : " The steward adds the plan’s next steps here; Spider Lab starts them in this order whenever the limits allow."}</div>`}
+    ${more > 0 ? `<details class="fold-more wk-more" data-k="work-more" ${openPref("work-more", false)}><summary>${chev} ${more} more queued</summary>${wRows.slice(SHOW).join("")}</details>` : ""}
+    ${closedRows.length ? `<details class="fold" id="work-closed" data-k="work-done" ${openPref("work-done", false)}><summary><h3 class="wk-h">Closed <span class="count">${closedRows.length}</span>${nFailed ? ` <span class="lb bad">${nFailed} failed in the last day</span>` : ""}${chev}</h3></summary>${closedRows.join("")}</details>` : ""}</section>`;
 }
 async function refreshWork() {
   const pid = LAB.cur, d = LAB.data[pid]; if (!d || !d.available) return;
@@ -755,6 +808,8 @@ $("#lab").addEventListener("click", async (e) => {
   if (g) { e.preventDefault(); setView("usage"); return; }
   const gd = e.target.closest("[data-goto-dec]");
   if (gd) { e.preventDefault(); const s = document.getElementById("lab-dec"); if (s) s.scrollIntoView({ behavior: "smooth", block: "start" }); return; }
+  const gc = e.target.closest("[data-goto-closed]");
+  if (gc) { e.preventDefault(); const f = document.getElementById("work-closed"); if (f) { f.open = true; f.scrollIntoView({ behavior: "smooth", block: "start" }); } return; }
   const gp = e.target.closest("[data-goto-pubs]");
   if (gp) { e.preventDefault(); const f = document.querySelector('[data-k="lab-pubs"]'); if (f) { f.open = true; f.scrollIntoView({ behavior: "smooth", block: "start" }); } return; }
   const t = e.target.closest("[data-work]"); if (!t) return;
@@ -768,7 +823,8 @@ $("#lab").addEventListener("click", async (e) => {
   if (action === "reopen") { note = prompt("Reopen: why it goes round again (e.g. a check found a gap)"); if (note === null) return; }
   t.disabled = true;
   try {
-    LAB.data[LAB.cur].work = await api(`/api/labs/${LAB.cur}/work`, { action, id: t.dataset.id, provider: t.dataset.provider || null, load: t.dataset.load || null, evidence, note });
+    const why = $("#work-reason");
+    LAB.data[LAB.cur].work = await api(`/api/labs/${LAB.cur}/work`, { action, id: t.dataset.id, provider: t.dataset.provider || null, load: t.dataset.load || null, evidence, note, reason: (why && why.value) || null });
     if (action === "start") toast("Started");
   } catch (err) { toast(err.message, true); }
   renderLab();

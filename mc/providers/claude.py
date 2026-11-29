@@ -16,7 +16,8 @@ What maps where:
     interrupt / pause        ClaudeSDKClient.interrupt()
     terminate                ClaudeSDKClient.disconnect()
     resume after restart     ClaudeAgentOptions(resume=<session id>)
-    plan usage               RateLimitEvent (utilization, reset, overage state)
+    plan usage               RateLimitEvent (status, reset, overage state; each window's use from its raw
+                             `unifiedWindows`), and Claude Code's own `/usage` command between sessions
 """
 from __future__ import annotations
 
@@ -24,19 +25,34 @@ import asyncio
 import contextlib
 import json
 import os
+import re
 import time
 
 from .. import agent_tools
 
 NO_SESSION_ALLOW = {"Bash"}  # shell commands are approved one at a time, never "for the rest of the session"
 # What a reviewer may use (it reads and searches; it never changes anything), and what it isn't even offered.
-READ_ONLY_RELATIONS = ("review", "tutor")
+READ_ONLY_RELATIONS = ("review", "tutor", "advisor")
 REVIEW_TOOLS = {"Read", "Grep", "Glob", "LS", "WebSearch", "WebFetch", "TodoWrite"}
 REVIEW_DENIED = ["Bash", "Edit", "Write", "MultiEdit", "NotebookEdit", "ExitPlanMode", "Task", "Agent", "KillShell"]
 
 
 PATH_KEYS = ("file_path", "path", "notebook_path")
 BLIND_MARKERS = ("worktrees", "mission-control", "desktop", "..")  # plus the labs' repository names
+# Spider Lab's private stores: the research dataset (research.db: records, experiments, their outcomes), exports of
+# it, the push key and the API token, in the live home and in the snapshot demo's copy. mc.db, the operational state the
+# stewards read to follow their sessions, stays open to them.
+PRIVATE_RE = re.compile(r"\.mission-control(?:-demo)?[\\/]+(?:research\.db|private\b|exports\b|research\b|push\b|token\b)", re.I)
+
+
+def private_denial(tool: str, inp: dict) -> str | None:
+    """Why a research agent may not make this tool call (None: it may): it reaches for Spider Lab's private data. A guard
+    against the plain ways in, like blind_denial; the API refuses the dataset to scripts and agents as well."""
+    text = " ".join(str((inp or {}).get(k) or "") for k in PATH_KEYS + ("command", "pattern", "glob"))
+    if PRIVATE_RE.search(text):
+        return ("Spider Lab's research dataset, its exports and its keys are private to the director and not open to "
+                "research agents; use Spider Lab's tools for what you need (wake-ups, the work queue)")
+    return None
 
 
 def blind_denial(cwd: str, tool: str, inp: dict, home: str = "", repos: tuple = ()) -> str | None:
@@ -83,6 +99,29 @@ def turn_cost(total: float, last: float | None, seen: float | None, tokens_in: i
     return total if total <= cap else 0.0
 
 
+def rate_limit_reading(i) -> dict:
+    """What a RateLimitEvent says about the plan. The CLI fills the top-level `utilization` only near a limit (it was
+    None at 36% of the week); every event carries each window's use in its raw `unifiedWindows`, so that fills it in."""
+    raw = getattr(i, "raw", None) or {}
+    windows = {k: {"utilization": v.get("utilization"), "resets_at": v.get("resetsAt"), "status": v.get("status")}
+               for k, v in (raw.get("unifiedWindows") or {}).items() if isinstance(v, dict) and v.get("utilization") is not None}
+    util = i.utilization
+    if util is None:
+        util = (windows.get(i.rate_limit_type or "") or {}).get("utilization")
+    return {"status": i.status, "resets_at": i.resets_at, "rate_limit_type": i.rate_limit_type, "utilization": util,
+            "overage_status": i.overage_status, "overage_disabled_reason": i.overage_disabled_reason,
+            **({"windows": windows} if windows else {})}
+
+
+USAGE_WEEK = re.compile(r"Current week \(all models\):\s*(\d+(?:\.\d+)?)%\s*used")
+
+
+def usage_week(text: str) -> float | None:
+    """The all-models week's use, as a fraction, from the text of Claude Code's `/usage` command."""
+    m = USAGE_WEEK.search(text or "")
+    return float(m.group(1)) / 100 if m else None
+
+
 class ClaudeProvider:
     name = "claude"
     can_steer = False  # follow-ups typed during a turn are queued and sent when it ends
@@ -93,6 +132,8 @@ class ClaudeProvider:
         self.live: dict[str, dict] = {}  # session id -> {client, reader, allow, model}
         self._factory = client_factory
         self._sessions_api = sessions_api  # tests pass a stand-in; otherwise the SDK's session functions
+        self.usage_query = None  # tests pass a stand-in for the SDK's query(); None uses the SDK
+        self.usage_off: str | None = None  # why the `/usage` reading is off for this process, if it is
 
     # ---- availability ------------------------------------------------------------------------
     def status(self) -> dict:
@@ -103,6 +144,35 @@ class ClaudeProvider:
         c = self.cfg.provider("claude")
         return {"ok": bool(c.get("enabled", True)), "detail": "Claude Code via the Agent SDK, on your Claude login",
                 "models": c.get("models") or ["default"], "modes": ["default", "acceptEdits", "plan", "auto"]}
+
+    async def plan_usage(self) -> float | None:
+        """The plan's all-models weekly use (a fraction), read with Claude Code's own `/usage` command, the same
+        numbers its usage screen shows. It's a local command: no model call, no tokens, and the CLI handles the login,
+        so Spider Lab still never reads a credential. A reply that cost anything or took a model turn means the command
+        isn't local any more: the reading turns itself off for this process rather than spend on it again."""
+        if self.usage_off:
+            return None
+        from claude_agent_sdk import ClaudeAgentOptions, ResultMessage, SystemMessage
+        c = self.cfg.provider("claude")
+        opts = ClaudeAgentOptions(max_turns=1, tools=[], model="haiku", setting_sources=[], cwd=str(self.cfg.dir),
+                                  cli_path=c.get("cli_path") or None, stderr=lambda line: None)
+        if self.usage_query is None:
+            from claude_agent_sdk import query as run
+        else:
+            run = self.usage_query
+        result = None
+        async for msg in run(prompt="/usage", options=opts):
+            if isinstance(msg, SystemMessage) and msg.subtype == "init" and (msg.data or {}).get("apiKeySource", "none") not in (None, "none"):
+                self.usage_off = "Claude Code is on an API key, not the subscription"
+                return None
+            if isinstance(msg, ResultMessage):
+                result = msg
+        if result is None:
+            return None
+        if float(result.total_cost_usd or 0) > 0 or int(result.num_turns or 0) > 0:
+            self.usage_off = "`/usage` took a model turn instead of running locally"
+            return None
+        return usage_week(result.result or "")
 
     # ---- Claude Code chats already on this computer ----------------------------------------------
     def _api(self):
@@ -191,22 +261,24 @@ class ClaudeProvider:
         review = s.get("relation") in READ_ONLY_RELATIONS
         if review:  # a reviewer reads and talks: read-only tools, nothing to approve, no plan mode to exit
             mode = "default"
-        wake_tools = [f"mcp__mission_control__{n}" for n in agent_tools.NAMES]
-        hooks = None
-        if s.get("relation") == "verify" and not s.get("repo") and str(s.get("title") or "").startswith("Blind derivation") and s.get("cwd"):
-            from claude_agent_sdk import HookMatcher  # every tool call, whatever the permission mode: keep it in its workspace
-            home = str(self.cfg.dir)
+        advisor = s.get("relation") == "advisor"  # the director's advisor: its own read-only tools (mc/advisor.py)
+        from .. import advisor as adv
+        wake_tools = [f"mcp__mission_control__{n}" for n in (adv.NAMES if advisor else agent_tools.NAMES)]
+        from claude_agent_sdk import HookMatcher  # every tool call, whatever the permission mode
+        blind = s.get("relation") == "verify" and not s.get("repo") and str(s.get("title") or "").startswith("Blind derivation") and s.get("cwd")
+        home = str(self.cfg.dir)
 
-            async def blind_guard(data, _tool_use_id, _ctx):
-                why = blind_denial(s["cwd"], data.get("tool_name") or "", data.get("tool_input") or {}, home, tuple(self.cfg.repos))
-                return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
-                                               "permissionDecisionReason": why}} if why else {}
-            hooks = {"PreToolUse": [HookMatcher(matcher=None, hooks=[blind_guard])]}
+        async def guard(data, _tool_use_id, _ctx):
+            tool, inp = data.get("tool_name") or "", data.get("tool_input") or {}
+            why = private_denial(tool, inp) or (blind_denial(s["cwd"], tool, inp, home, tuple(self.cfg.repos)) if blind else None)
+            return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                           "permissionDecisionReason": why}} if why else {}
+        hooks = {"PreToolUse": [HookMatcher(matcher=None, hooks=[guard])]}
         opts = ClaudeAgentOptions(
             hooks=hooks,
             allowed_tools=(sorted(REVIEW_TOOLS) if review else []) + wake_tools,
             disallowed_tools=REVIEW_DENIED if review else [],
-            mcp_servers={"mission_control": agent_tools.claude_server(self.manager, sid)},
+            mcp_servers={"mission_control": agent_tools.claude_server(self.manager, sid, advisor=advisor)},
             # In-session background waits otherwise end at Claude Code's 10-minute shell limit.
             env={"BASH_MAX_TIMEOUT_MS": str(24 * 3600 * 1000)},
             cwd=s.get("cwd") or None,
@@ -214,6 +286,9 @@ class ClaudeProvider:
             resume=s.get("ref") if resume else None,
             permission_mode=mode,
             include_partial_messages=True,
+            # a turn that reads images (scans, plots) sends messages well over the SDK's 1 MB default, which crashed the
+            # session ("JSON message exceeded maximum buffer size")
+            max_buffer_size=64 * 1024 * 1024,
             can_use_tool=lambda name, inp, ctx: self._can_use_tool(sid, name, inp, ctx),
             system_prompt={"type": "preset", "preset": "claude_code",
                            "append": self.projects.context(s.get("project"), s.get("cwd"), s.get("branch"), s.get("repo"),
@@ -328,10 +403,7 @@ class ClaudeProvider:
                     await m.turn_ended(sid)
                 elif isinstance(msg, RateLimitEvent):
                     i = msg.rate_limit_info
-                    m.monitor.claude_rate_limit({"status": i.status, "resets_at": i.resets_at,
-                                                 "rate_limit_type": i.rate_limit_type, "utilization": i.utilization,
-                                                 "overage_status": i.overage_status,
-                                                 "overage_disabled_reason": i.overage_disabled_reason})
+                    m.monitor.claude_rate_limit(rate_limit_reading(i))
                     if i.status == "rejected":
                         m.emit(sid, "system", {"text": "Claude reports the plan's limit is reached. New turns are held "
                                                        "until it resets, so nothing spills into extra usage."})
@@ -339,7 +411,7 @@ class ClaudeProvider:
             raise
         except Exception as e:  # noqa: BLE001
             m.emit(sid, "error", {"text": f"Claude Code session stopped: {e}"})
-            m.set_status(sid, "error")
+            m.set_status(sid, "error", bg=None)  # its background tasks lived in the process that just stopped
             self.live.pop(sid, None)
 
     # ---- approvals ---------------------------------------------------------------------------

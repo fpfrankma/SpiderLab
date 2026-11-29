@@ -122,7 +122,7 @@ def handle(m):
         send({"id": rid, "result": {"rateLimits": limits(), "rateLimitsByLimitId": None, "ordinaryUsageAllowed": True}})
     elif meth == "thread/start":
         send({"id": rid, "result": {"thread": {"id": f"thr-{next(ids)}"}, "model": p.get("model") or "gpt-6.2-sol",
-                                    "modelProvider": "openai", "cwd": p.get("cwd")}})
+                                    "modelProvider": "openai", "cwd": p.get("cwd"), "reasoningEffort": "low"}})
     elif meth == "thread/resume":
         send({"id": rid, "result": {"thread": {"id": p["threadId"]}, "model": "gpt-6.2-sol"}})
     elif meth == "turn/start":
@@ -143,6 +143,9 @@ def handle(m):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:3] == ["login", "status"]:  # what `python -m mc doctor` asks
+        print("Logged in using ChatGPT (simulated: tests/fake_codex.py)")
+        sys.exit(0)
     assert sys.argv[1:2] == ["app-server"], "usage: fake_codex.py app-server"
     for line in sys.stdin:
         if line.strip():

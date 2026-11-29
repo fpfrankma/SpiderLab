@@ -2,7 +2,8 @@
 
 The usage guard is how Spider Lab keeps to "no incremental charges":
   * Claude Code reports rate-limit state in its stream (status allowed / allowed_warning / rejected,
-    utilization, reset time, and the state of pay-as-you-go overage). When the plan's limit is
+    each window's utilization and reset time, and the state of pay-as-you-go overage), and its own
+    `/usage` command reports the week's use between sessions. When the plan's limit is
     reached, new Claude turns are refused until the reset, instead of spilling into extra usage.
   * Codex reports the ChatGPT plan's windows (used percent, reset time) and any purchased credits.
     When a window is exhausted, new Codex turns are refused until the reset rather than drawing on
@@ -51,12 +52,41 @@ class Monitor:
 
     def claude_rate_limit(self, info: dict):
         prev = (self.db.usage().get("claude") or {}).get("info") or {}
+        now = time.time()
+        # an event can report fewer windows than the last one: keep the others until they reset
+        windows = {k: v for k, v in (prev.get("windows") or {}).items() if not v.get("resets_at") or v["resets_at"] > now}
+        windows.update({k: {**v, "read": now} for k, v in (info.get("windows") or {}).items()})
+        info = {**info, "windows": windows} if windows else {k: v for k, v in info.items() if k != "windows"}
         self.db.set_usage("claude", {"info": info})
         self._publish()
         if info.get("status") != prev.get("status") and self.manager and info.get("status") in ("allowed_warning", "rejected"):
             self.manager.hub.publish({"type": "notice", "level": "warn" if info["status"] == "allowed_warning" else "bad",
                                       "text": f"Claude plan usage: {info['status'].replace('_', ' ')}"
                                               + (f" ({round(100 * info['utilization'])}% used)" if info.get("utilization") is not None else "")})
+
+    def claude_week(self, utilization: float):
+        """The week's use from `/usage`, between the sessions' own reports. The reset comes from the last event (the
+        command prints it only as text); a weekly window that has reset since moves on by whole weeks."""
+        now = time.time()
+        info = dict((self.db.usage().get("claude") or {}).get("info") or {})
+        windows = dict(info.get("windows") or {})
+        w = dict(windows.get("seven_day") or {})
+        resets = w.get("resets_at") or (info.get("resets_at") if info.get("rate_limit_type") == "seven_day" else None)
+        while resets and resets <= now:
+            resets += 7 * 86400
+        w.update(utilization=utilization, read=now, source="usage", **({"resets_at": resets} if resets else {}))
+        windows["seven_day"] = w
+        info["windows"] = windows
+        if info.get("rate_limit_type") == "seven_day":
+            info["utilization"] = utilization
+            info["resets_at"] = resets or info.get("resets_at")
+        self.db.set_usage("claude", {**(self.db.usage().get("claude") or {}), "info": info})
+        self._publish()
+
+    def claude_week_read(self) -> float:
+        """When the week's use was last read, by either route (0: never)."""
+        info = (self.db.usage().get("claude") or {}).get("info") or {}
+        return float(((info.get("windows") or {}).get("seven_day") or {}).get("read") or 0)
 
     def codex_rate_limits(self, snapshot: dict, by_id: dict | None = None):
         windows = []
