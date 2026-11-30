@@ -342,8 +342,10 @@ class MCTest(unittest.IsolatedAsyncioTestCase):
         # the compute desk: a reservation keeps the farm worker off the math cores; stopping a job leaves a STOP file
         jobdir = self.tmp / "mathjob"; jobdir.mkdir()
         self.ctx.cfg.data["compute"] = {"math_jobs": [{"name": "search", "dir": str(jobdir), "match": "no-such-process-xyz"}]}
-        self.assertEqual(self.ctx.compute.act("reserve", 4)["reserve"], 4)
-        self.assertLessEqual(self.ctx.compute.act("reserve", 99)["reserve"], 14)  # the farm always keeps two cores
+        from mc import compute as compute_mod  # the reservation is capped at this machine's cores less the farm's two
+        cpus = (compute_mod.psutil.cpu_count() if compute_mod.psutil else 16) or 16
+        self.assertEqual(self.ctx.compute.act("reserve", 4)["reserve"], max(0, min(4, cpus - 2)))
+        self.assertEqual(self.ctx.compute.act("reserve", 99)["reserve"], max(0, cpus - 2))  # the farm always keeps two cores
         self.ctx.compute.act("job_stop", name="search")
         self.assertTrue((jobdir / "STOP").exists())
         r = await self.client.post("/api/compute", json={"action": "reserve", "n": 2}, headers={"Authorization": f"Bearer {self.ctx.cfg.token()}", "X-MC": "1"})
