@@ -1,0 +1,7 @@
+# Text is stored and checked out with LF line endings, so scripts (tests/fake_codex.py's shebang) run on macOS and
+# Linux as well as Windows.
+* text=auto eol=lf
+*.png binary
+*.gif binary
+*.mp4 binary
+*.woff2 binary
