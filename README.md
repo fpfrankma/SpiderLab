@@ -8,7 +8,7 @@ lab's own operation is measured, so changes to it can be judged against a baseli
 
 It runs on one machine, on the director's own Claude and ChatGPT subscriptions, and is used daily to run two labs: a
 mathematics lab and a computational game-theory lab. One published output so far is a
-[new lower bound in extremal graph theory](https://github.com/fpfrankma/fractional-coloring-planar-graphs).
+[lower bound in extremal graph theory](https://github.com/fpfrankma/fractional-coloring-planar-graphs) (a preliminary release).
 
 <a href="docs/demo/spiderlab-demo.mp4"><img src="docs/demo/spiderlab-demo.gif" width="300" alt="A one-minute walkthrough on a phone, from the synthetic demo: a lab's four boxes opening in turn, a question, Sessions, the Advisor answering, Compute"></a>
 
