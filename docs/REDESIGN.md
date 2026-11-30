@@ -3,9 +3,9 @@
 Branch `pc/redesign` in `C:\Users\user\mission-control-redesign`. Built and tested on the synthetic demo only (port 8773);
 the live server was never opened or called.
 
-> The screenshots, scripts and bench results referred to here live outside the repository, in
-> `C:\Users\user\Desktop\Claude\spiderlab-review-2026-11-28\redesign\` (`before/`, `after/`, `scripts/`, `out/`);
-> the relative links below resolve there.
+> The before/after screenshots, scripts and bench results referred to here were kept outside the repository and
+> aren't published; the file names below are theirs. The published screenshots are in `docs/screenshots/`
+> (synthetic data only).
 
 ## 1. Feature inventory (from the code at 2667352, before any change)
 
@@ -229,24 +229,24 @@ same page at 2200 / 2600 px of height, to show the whole hierarchy.
 
 | View | Before | After |
 |---|---|---|
-| Lab, desktop | [before/lab-desktop.png](before/lab-desktop.png) | [after/lab-desktop.png](after/lab-desktop.png) |
-| Lab, desktop, whole page | [before/lab-tall-desktop.png](before/lab-tall-desktop.png) | [after/lab-tall-desktop.png](after/lab-tall-desktop.png) |
-| Lab, phone | [before/lab-phone.png](before/lab-phone.png) | [after/lab-phone.png](after/lab-phone.png) |
-| Lab, phone, whole page | [before/lab-tall-phone.png](before/lab-tall-phone.png) | [after/lab-tall-phone.png](after/lab-tall-phone.png) |
-| A session, desktop | [before/session-desktop.png](before/session-desktop.png) | [after/session-desktop.png](after/session-desktop.png) |
-| A session, phone | [before/session-phone.png](before/session-phone.png) | [after/session-phone.png](after/session-phone.png) |
-| Feed → Activity, desktop | [before/feed-desktop.png](before/feed-desktop.png) | [after/activity-desktop.png](after/activity-desktop.png) |
-| Feed → Activity, phone | [before/feed-phone.png](before/feed-phone.png) | [after/activity-phone.png](after/activity-phone.png) |
-| Projects → the lab's project card, desktop | [before/projects-desktop.png](before/projects-desktop.png) | [after/project-desktop.png](after/project-desktop.png) |
-| Projects → the lab's project card, phone | [before/projects-phone.png](before/projects-phone.png) | [after/project-phone.png](after/project-phone.png) |
-| Compute, desktop | [before/compute-desktop.png](before/compute-desktop.png) | [after/compute-desktop.png](after/compute-desktop.png) |
-| Compute, phone | [before/compute-phone.png](before/compute-phone.png) | [after/compute-phone.png](after/compute-phone.png) |
+| Lab, desktop | `before/lab-desktop.png` | `after/lab-desktop.png` |
+| Lab, desktop, whole page | `before/lab-tall-desktop.png` | `after/lab-tall-desktop.png` |
+| Lab, phone | `before/lab-phone.png` | `after/lab-phone.png` |
+| Lab, phone, whole page | `before/lab-tall-phone.png` | `after/lab-tall-phone.png` |
+| A session, desktop | `before/session-desktop.png` | `after/session-desktop.png` |
+| A session, phone | `before/session-phone.png` | `after/session-phone.png` |
+| Feed → Activity, desktop | `before/feed-desktop.png` | `after/activity-desktop.png` |
+| Feed → Activity, phone | `before/feed-phone.png` | `after/activity-phone.png` |
+| Projects → the lab's project card, desktop | `before/projects-desktop.png` | `after/project-desktop.png` |
+| Projects → the lab's project card, phone | `before/projects-phone.png` | `after/project-phone.png` |
+| Compute, desktop | `before/compute-desktop.png` | `after/compute-desktop.png` |
+| Compute, phone | `before/compute-phone.png` | `after/compute-phone.png` |
 
-New views (after only): Advisor [desktop](after/advisor-desktop.png) · [phone](after/advisor-phone.png); Sessions list
-and overview [desktop](after/sessions-desktop.png) · [phone list](after/sessions-phone.png) ·
-[phone overview](after/sessions-overview-phone.png); a question page [desktop](after/question-desktop.png) ·
-[phone](after/question-phone.png); the iOS Home Screen layout with a 47 px status bar
-[Labs](after/standalone-labs-phone.png) · [a conversation](after/standalone-session-phone.png).
+New views (after only): Advisor desktop · phone; Sessions list
+and overview desktop · phone list ·
+phone overview; a question page desktop ·
+phone; the iOS Home Screen layout with a 47 px status bar
+Labs · a conversation.
 
 ## 8. Fluidity: before and after
 

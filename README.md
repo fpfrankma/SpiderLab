@@ -150,7 +150,7 @@ http://127.0.0.1:8772/ (token: `synthetic-demo-token`), with stand-in agents. To
 `MC_HOME=<a new folder> python tools/simlab.py serve --providers both|claude|codex` serves it with the tests'
 simulated providers (port 8774): add a lab from the page and take it through its whole life without a login.
 
-The first run creates `~/.mission-control/` with no labs (`seed/examples/` has a configured installation); labs are
+The first run creates `~/.mission-control/` with no labs; labs are
 added from the page (New lab: create a repository or import research already on the machine). Set `MC_HOME` to keep it
 elsewhere. Spider Lab keeps its own clones of each lab's repositories there, and one git worktree per session. It
 listens on 127.0.0.1 only. For a phone, `tailscale serve --bg 8770` publishes it over HTTPS to your tailnet; never
