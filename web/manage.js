@@ -75,7 +75,7 @@ function obStepHtml() {
         <p class="small">${["claude", "codex"].map((p) => `<span class="${S.providers[p]?.ok ? "ok-t" : "t3"}">${PROV_NAME[p]}: ${S.providers[p]?.ok ? "set up" : esc(S.providers[p]?.detail || "not set up")}</span>`).join(" · ")}</p>
         <p class="t3 small">Plans, hard stops, tolerance and launch gates are platform-wide: <a href="#" data-act="nav" data-nav="compute">Compute → Limits</a>. Both a Claude and a ChatGPT subscription are recommended (independent cross-checks, load spread); either one works${["claude", "codex"].filter((p) => S.providers[p]?.ok).length === 1 ? ": with one, the lab's independent checks are same-family audits, marked as such" : ""}.</p></div>
       <div class="row wrap">${obField("resources.max_concurrent", "Steps at once in this lab", { type: "number", min: 1, max: 10, ph: `platform: ${lim["autopilot.max_concurrent"] ?? 2}`, err: "max_concurrent" })}
-        ${obField("resources.max_per_day", "Launches a day", { type: "number", min: 1, max: 10000, ph: `platform: ${lim["autopilot.max_per_day"] ?? 4}`, err: "max_per_day" })}</div>
+        ${obField("resources.max_per_day", "Launches a day (0: no cap)", { type: "number", min: 0, max: 10000, ph: `platform: ${lim["autopilot.max_per_day"] === 0 ? "no cap" : lim["autopilot.max_per_day"] ?? 4}`, err: "max_per_day" })}</div>
       <p class="note">The lab starts <b>paused</b>: nothing runs by itself until you resume it from its settings, after you've approved the steward's plan.</p>`; }
     case 4: { const p = OB.plan;
       if (!p) return `<p class="loading"><span class="sdot st-running"></span>Checking…</p>`;
@@ -83,7 +83,7 @@ function obStepHtml() {
         ${p.directions.length ? `<dt>Directions</dt><dd>${p.directions.map(esc).join("<br>")}</dd>` : ""}
         <dt>Repository</dt><dd>${p.repo.mode === "new" ? `new: <span class="mono">${esc(p.repo.key)}</span>` : `import: <span class="mono">${esc(p.repo.url)}</span> (${esc(p.repo.base)})`} · registry on <span class="mono">${esc(p.repo.branch)}</span></dd>
         <dt>Stages</dt><dd>${p.stages.map(esc).join(" → ")}</dd><dt>Verification</dt><dd>${p.methods.map((x) => esc((OB_METHODS.find((y) => y[0] === x) || [])[1])).join(", ")}${p.require_formal ? " · Lean before publishing" : ""}</dd>
-        <dt>Resources</dt><dd>${p.max_concurrent ? `${p.max_concurrent} at once` : "platform's steps at once"} · ${p.max_per_day ? `${p.max_per_day} launches a day` : "platform's daily launches"}</dd>
+        <dt>Resources</dt><dd>${p.max_concurrent ? `${p.max_concurrent} at once` : "platform's steps at once"} · ${p.max_per_day === 0 ? "no daily launch cap" : p.max_per_day ? `${p.max_per_day} launches a day` : "platform's daily launches"}</dd>
         <dt>Runs on</dt><dd>${(p.providers || []).length ? p.providers.map((x) => PROV_NAME[x]).join(" and ") + ((p.providers || []).length === 1 ? " (checks are same-family audits)" : "") : '<span class="warn-t">no provider set up yet</span>'}</dd><dt>Starts</dt><dd>paused</dd></dl>
         ${OB.fail ? `<div class="note bad">${esc(OB.fail)}</div>` : ""}`; }
   }
@@ -132,7 +132,7 @@ ACT["ob-next"] = () => {
 };
 function obPayload() {
   const d = JSON.parse(JSON.stringify(obDraft()));
-  for (const k of ["max_concurrent", "max_per_day"]) d.resources[k] = d.resources[k] ? +d.resources[k] : null;
+  for (const k of ["max_concurrent", "max_per_day"]) d.resources[k] = d.resources[k] === "" || d.resources[k] == null ? null : +d.resources[k];
   return d;
 }
 async function obCheck() {
@@ -182,16 +182,16 @@ function renderLabSettings() {
       <div class="field"><span>Verification methods</span>${OB_METHODS.map(([k, l]) => `<label class="check"><input type="checkbox" data-lsm="${k}" ${methods.includes(k) ? "checked" : ""}><span>${l}</span></label>`).join("")}${err("methods")}</div>
       ${methods.includes("formalization") ? `<label class="check"><input type="checkbox" data-lsf ${ed("require_formal", o.require_formal) ? "checked" : ""}><span>Lean before publishing</span></label>${err("require_formal")}` : ""}
       <div class="row wrap"><label class="field">Steps at once<input type="number" min="1" max="10" data-ls="max_concurrent" value="${esc(ed("max_concurrent", o.max_concurrent) ?? "")}" placeholder="platform: ${p.max_concurrent}">${err("max_concurrent")}</label>
-        <label class="field">Launches a day<input type="number" min="1" max="10000" data-ls="max_per_day" value="${esc(ed("max_per_day", o.max_per_day) ?? "")}" placeholder="platform: ${p.max_per_day}">${err("max_per_day")}</label></div>
+        <label class="field">Launches a day <span class="t3">0: no cap</span><input type="number" min="0" max="10000" data-ls="max_per_day" value="${esc(ed("max_per_day", o.max_per_day) ?? "")}" placeholder="platform: ${p.max_per_day || "no cap"}">${err("max_per_day")}</label></div>
       <details class="fold-in"><summary>${icon("chev", 14)}Checkers for this lab</summary><p class="t3 small">Empty: the platform's default checker for the mode.</p>
         ${methods.filter((m) => m !== "statement").map((m) => { const c = (ed("checks", o.checks) || {})[m] || {}, pd = p.checks[m] || {};
           return `<div class="row wrap ls-check"><span class="small grow">${esc((OB_METHODS.find((x) => x[0] === m) || [])[1])}</span>
             <select data-lsc="${m}" data-f="provider" class="sel-sm"><option value="">platform (${esc(pd.provider || "auto")})</option>${["claude", "codex"].map((x) => `<option value="${x}" ${c.provider === x ? "selected" : ""}>${PROV_NAME[x]}</option>`).join("")}</select>
-            <input data-lsc="${m}" data-f="model" value="${esc(c.model || "")}" placeholder="${esc(pd.model || "default model")}" class="ls-model"></div>`; }).join("")}${err("checks")}</details>
+            <select data-lsc="${m}" data-f="model" class="sel-sm" aria-label="model">${modelOptions((v.models || {})[c.provider || pd.provider || "claude"], c.model || "", `platform (${pd.model || "default model"})`)}</select></div>`; }).join("")}${err("checks")}</details>
       <div class="row"><span class="grow"></span><button class="btn primary" data-act="lab-save" ${Object.keys(LS.edit).length ? "" : "disabled"}>Save</button></div></section>
     <section class="ls-sec ls-shared"><h3 class="label">Shared across labs</h3>
       <p class="small">${["claude", "codex"].map((x) => { const u = p.use[x] || {}; return `${PROV_NAME[x]}: ${u.used != null ? `${Math.round(u.used)}% of the week` : "use not reported"}, hard stop ${u.hard_stop}%, ${u.allowed ?? "–"} points of tolerance`; }).join(" · ")}.
-        Steps at once per lab ${p.max_concurrent}, launches a day ${p.max_per_day}; nothing starts below ${p.gates.disk_gb} GB free.</p>
+        Steps at once per lab ${p.max_concurrent}, ${p.max_per_day ? `launches a day ${p.max_per_day}` : "no daily launch cap"}; nothing starts below ${p.gates.disk_gb} GB free.</p>
       <p class="t3 small">Plans, limits, gates and experiments are platform-wide: <a href="#" data-act="limits">change them on Compute</a>.</p></section>
     <section class="ls-sec"><h3 class="label">Repository</h3><p class="small mono">${(o.repos || []).map(esc).join(", ")} · registry on ${esc(o.branch || "the base branch")}</p>
       <label class="field">Publishes to <span class="t3">a GitHub owner/name, a git URL or a folder (#branch optional); empty: the platform's</span>
@@ -214,8 +214,10 @@ document.addEventListener("change", (e) => {
   else if (e.target.matches("[data-lsc]")) {
     const m = e.target.dataset.lsc, checks = JSON.parse(JSON.stringify("checks" in LS.edit ? LS.edit.checks : (LS.v.own.checks || {})));
     checks[m] = { ...(checks[m] || {}), [e.target.dataset.f]: e.target.value || null };
+    if (!checks[m].provider && checks[m].model && e.target.dataset.f === "model") checks[m].provider = (LS.v.platform.checks[m] || {}).provider || "claude";  // a model alone: on the platform's checker
     if (!checks[m].provider) checks[m] = null;
     LS.edit.checks = checks; const b = $('[data-act="lab-save"]'); if (b) b.disabled = false;
+    if (e.target.dataset.f === "provider") renderLabSettings();  // the model list is the new provider's
   }
 });
 ACT["lab-save"] = async () => {

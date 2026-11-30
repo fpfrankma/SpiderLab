@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import os
 import shutil
 import subprocess
 import sys
@@ -64,7 +65,7 @@ def watchdog_note(ctx) -> str | None:
 
 async def background(ctx):
     """Slow refreshes, all read-only toward everything Spider Lab doesn't own."""
-    from . import improve, scorecard
+    from . import backup, improve, scorecard
     async def every(seconds, fn, name):
         while True:
             try:
@@ -111,18 +112,50 @@ async def background(ctx):
              asyncio.create_task(every(600, lambda: ctx.manager.check_autopilot(ctx.labs), "autopilot")),
              asyncio.create_task(every(120, lambda: ctx.manager.dispatch(ctx.labs), "dispatch")),
              asyncio.create_task(every(60, lambda: asyncio.to_thread(ctx.compute.apply), "compute")),
-             asyncio.create_task(every(3600, lambda: asyncio.to_thread(scorecard.snapshot_daily, ctx.db, ctx.labs, ctx.cfg), "scorecard"))]
+             asyncio.create_task(every(3600, lambda: asyncio.to_thread(scorecard.snapshot_daily, ctx.db, ctx.labs, ctx.cfg), "scorecard")),
+             asyncio.create_task(every(3600, lambda: asyncio.to_thread(backup.tick, ctx.cfg, ctx.db, ctx.notifier), "backup"))]
     if ctx.monitor.farm_endpoint():
         tasks.append(asyncio.create_task(every(max(30, int(farm.get("poll_seconds", 120))),
                                                lambda: asyncio.to_thread(ctx.monitor.poll_farm), "farm")))
     return tasks
 
 
+_INSTANCE = None  # the open lock file: held for the life of the server process
+
+
+def single_instance(home: Path):
+    """Hold this data folder's server lock, or exit: one server per data folder. Startup recovery marks every running
+    session idle, interrupts its steps and cancels its approvals, so a second copy started beside a running one (by
+    hand, or a restart whose kill didn't land) would wreck the first one's state before failing to take the port. The
+    operating system releases the lock when the process ends, however it ends."""
+    global _INSTANCE
+    try:
+        home.mkdir(parents=True, exist_ok=True)
+        f = open(home / "server.lock", "a+b")
+    except OSError as e:  # can't even open it: run unguarded rather than not at all
+        print(f"Couldn't open {home / 'server.lock'} ({e}): starting without the one-server guard.")
+        return
+    try:
+        if os.name == "nt":
+            import msvcrt
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        sys.exit(f"Spider Lab is already running on {home} (its server.lock is held): not starting a second copy.")
+    _INSTANCE = f
+
+
 def serve(host: str | None, port: int | None, claude_factory=None):
     """Run the server (`claude_factory`: a stand-in for the Claude SDK client, for tools/simlab.py; None is the SDK)."""
     from aiohttp import web
     from .web import make_app
+    from .config import home
     removed = scrub_process_env()
+    single_instance(home())  # before anything touches the state: recover() below rewrites it
     ctx = build(claude_factory=claude_factory)
     ctx.manager.recover()
     cfg = ctx.cfg

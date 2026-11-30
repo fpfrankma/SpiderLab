@@ -4,7 +4,7 @@ test Spider Lab end to end without an account. Usage: fake_codex.py app-server
 
 Turn behaviour depends on the message text:
     "run..."       (at the start) asks for approval of a shell command, then reports its result
-    "slow ..."     waits until interrupted (or 5 s)
+    "slow ..."     waits until interrupted (or 5 s); "HANG60" the same for 60 s
     "exhaust ..."  reports the plan's primary window at 100 %
     "VERDICT"      (a verification prompt) answers with `VERDICT: confirmed`
     "[Automatic update ... boring"  (a watching reviewer's update) answers NOTHING
@@ -69,8 +69,8 @@ def run_turn(tid, turn, text):
         item.update(status="completed" if ok else "declined", aggregatedOutput="total 0\nREADME.md\n" if ok else None,
                     exitCode=0 if ok else None)
         notify("item/completed", {"threadId": tid, "turnId": turn, "item": item, "completedAtMs": 0})
-    if "slow" in text:
-        end = time.time() + 5
+    if "slow" in text or "HANG60" in text:
+        end = time.time() + (60 if "HANG60" in text else 5)
         while time.time() < end and turn not in interrupted:
             time.sleep(0.02)
         if turn in interrupted:

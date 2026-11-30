@@ -156,10 +156,12 @@ class MCTest(unittest.IsolatedAsyncioTestCase):
             "## Verification\n- C1: adversarial audit by Fable, confirmed\n")
         (work / "lab" / "publications").mkdir()
         (work / "lab" / "publications" / "bound.md").write_text(
-            "---\ntitle: A 29/9 bound\nkind: result\nclaims: [Q-002:C1]\nfiles: [README.md]\nnovelty_checked: 2026-11-27\nstatus: ready\n---\n"
+            "---\ntitle: A 29/9 bound\nkind: result\nclaims: [Q-002:C1]\nfiles: [evidence/bound-check.txt]\nnovelty_checked: 2026-11-27\nstatus: ready\n---\n"
             "## Public text\nWe show the bound is 29/9.\n\n## Post\nA new lower bound: 29/9.\n")
         (work / "lab" / "publications" / "early.md").write_text(
             "---\ntitle: Too early\nkind: result\nclaims: [Q-001:C1]\nstatus: ready\n---\n## Public text\nNot yet.\n")
+        (work / "evidence").mkdir()
+        (work / "evidence" / "bound-check.txt").write_text("29/9: every case checked\n")  # (not a README.md: the folder's is generated)
         (work / "lab" / "glossary" / "outerplanar-graph.md").write_text("---\nterm: outerplanar graph\n---\n## Definition\nDrawn with all vertices outside.\n")
         (work / "lab" / "inbox.md").write_text("## [open] Verify Q-001 first?\nRecommend yes.\n\n## [decided 2026-11-25] Old\nDone.\n")
         (work / "lab" / "briefings" / "2026-11-26.md").write_text("## What changed\nA proof was written.\n")
@@ -305,10 +307,11 @@ class MCTest(unittest.IsolatedAsyncioTestCase):
         import mc.core
         bound = next(p for p in labs.read("lab")["publications"] if p["slug"] == "bound")
         clone = self.ctx.cfg.dir / "repos" / "proj"
-        self.assertEqual(bound["file_blobs"]["README.md"], git(clone, "rev-parse", "origin/main:README.md").strip())
+        self.assertEqual(bound["file_blobs"]["evidence/bound-check.txt"], git(clone, "rev-parse", "origin/main:evidence/bound-check.txt").strip())
         with mock.patch("mc.core.blob_bytes", wraps=mc.core.blob_bytes) as bb:
             out = await self.m.publish("lab", labs, "bound", True)
-        self.assertEqual([c.args[1] for c in bb.call_args_list], [bound["file_blobs"]["README.md"]])
+        self.assertEqual([c.args[1] for c in bb.call_args_list], [bound["file_blobs"]["evidence/bound-check.txt"]])
+        self.assertEqual(git(self.tmp, "--git-dir", str(public), "show", f"main:{out['folder']}/bound-check.txt"), "29/9: every case checked\n")
         readme = git(self.tmp, "--git-dir", str(public), "show", f"main:{out['folder']}/README.md")
         self.assertIn("We show the bound is 29/9.", readme)
         self.assertIn("verified by Fable adversarial audit", readme)
@@ -320,10 +323,18 @@ class MCTest(unittest.IsolatedAsyncioTestCase):
         (work / "stray.txt").write_text("a leftover from a failed attempt\n")
         (work / "lab" / "half-written").mkdir(parents=True, exist_ok=True)
         (work / "lab" / "half-written" / "draft.md").write_text("private draft\n")
-        await self.m.publish("lab", labs, "bound", True, manifest=bound["manifest"])
+        (work / out["folder"] / "old-version.txt").write_text("a file the earlier version had\n")
+        git(work, "add", "--", f"{out['folder']}/old-version.txt")  # (only it: the leftovers above stay untracked)
+        git(work, "commit", "-qm", "an earlier version's extra file")
+        git(work, "push", "-q", "origin", "HEAD:main")
+        again = await self.m.publish("lab", labs, "bound", True, manifest=bound["manifest"])
+        self.assertEqual(again["folder"], out["folder"])  # its own folder again, not a second one
         tree = git(self.tmp, "--git-dir", str(public), "ls-tree", "-r", "--name-only", "main")
         self.assertNotIn("stray.txt", tree)
         self.assertNotIn("half-written", tree)
+        self.assertNotIn("old-version.txt", tree)  # (2026-11-29) nothing of the earlier version lingers
+        index = git(self.tmp, "--git-dir", str(public), "show", "main:README.md")
+        self.assertEqual(index.count(f"]({out['folder']}/)"), 1)  # one index line, not one per publish
         # the README Spider Lab writes (claim text, who verified, the lab's name) is leak-scanned like the rest
         labs._cache.clear()  # reads are cached by the registry's commit
         with mock.patch("mc.labs.public_readme", return_value="Checked in session 1126-a9e389 on C:\\Users\\user\\x"):
@@ -331,8 +342,16 @@ class MCTest(unittest.IsolatedAsyncioTestCase):
         labs._cache.clear()
         self.assertTrue(any(g.startswith("public README: a Spider Lab session id") for g in leaky["gate"]))
         self.assertTrue(any("local file path" in g for g in leaky["gate"]))
+        sib = work / "lab" / "2026-01-01-lower-bound"  # another publication whose name ends in this one's
+        sib.mkdir(parents=True, exist_ok=True)
+        (sib / "README.md").write_text("A lower bound.\n")
+        git(work, "add", "-A")
+        git(work, "commit", "-qm", "another publication")
+        git(work, "push", "-q", "origin", "HEAD:main")
         await self.m.withdraw("lab", labs, "bound")  # one step takes it down again
-        self.assertNotIn(out["folder"], git(self.tmp, "--git-dir", str(public), "ls-tree", "-r", "--name-only", "main"))
+        tree = git(self.tmp, "--git-dir", str(public), "ls-tree", "-r", "--name-only", "main")
+        self.assertNotIn(out["folder"], tree)
+        self.assertIn("lab/2026-01-01-lower-bound/README.md", tree)  # (2026-11-29) "bound" doesn't take "lower-bound" down
         self.ctx.cfg.data.pop("publish")
         leaks = " | ".join(leak_scan("Run C:\\Users\\user\\x with ghp_abcdefghijklmnopqrstuv123 from 100.64.12.34; see session 1126-a9e389 "
                                      "or mail me@example.org. Do not publish. Mentions unreleased-study.", ["unreleased-study"]))
@@ -451,6 +470,39 @@ class MCTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.m.push_handoffs(labs), [sid])
         self.assertIn(f"mc/{sid}", git(self.tmp, "--git-dir", str(self.tmp / "proj.git"), "branch"))
         self.assertEqual(self.m.push_handoffs(labs), [])  # nothing new: nothing pushed
+        # never to a public repository, and not while GitHub can't say (2026-11-29: the public pre-registration repo)
+        (wt / "more.md").write_text("more\n"); git(wt, "add", "-A"); git(wt, "commit", "-qm", "more")
+        self.m._repo_public = lambda repo: True
+        self.assertEqual(self.m.push_handoffs(labs), [])
+        self.assertEqual(self.m.push_handoffs(labs), [])
+        held = [e for e in self.ctx.db.events(sid) if "is public on GitHub" in (e["data"].get("text") or "")]
+        self.assertEqual(len(held), 1)  # said once
+        self.m._repo_public = lambda repo: None
+        self.assertEqual(self.m.push_handoffs(labs), [])
+        del self.m._repo_public
+        self.assertEqual(self.m.push_handoffs(labs), [sid])  # a local remote isn't GitHub: pushed as before
+        import io as io_, urllib.error as ue
+        from unittest import mock
+        self.ctx.cfg.data["repos"]["gh-pub"] = {"url": "https://github.com/someone/open.git"}
+        self.ctx.cfg.data["repos"]["gh-priv"] = {"url": "git@github.com:someone/closed.git"}
+        self.ctx.cfg.data["repos"]["gh-down"] = {"url": "https://github.com/someone/down"}
+        asked = []
+
+        def fake_urlopen(req, timeout=None):
+            asked.append(req.full_url)
+            if req.full_url.endswith("/open"):
+                return contextlib_.closing(io_.BytesIO(b'{"private": false}'))
+            if req.full_url.endswith("/closed"):
+                raise ue.HTTPError(req.full_url, 404, "Not Found", {}, None)
+            raise ue.URLError("offline")
+        import contextlib as contextlib_
+        with mock.patch("mc.core.urllib.request.urlopen", fake_urlopen):
+            self.assertEqual([self.m._repo_public(r) for r in ("gh-pub", "gh-priv", "gh-down", "proj")], [True, False, None, False])
+            self.assertTrue(self.m._repo_public("gh-pub"))
+        self.assertEqual(asked, ["https://api.github.com/repos/someone/open", "https://api.github.com/repos/someone/closed",
+                                 "https://api.github.com/repos/someone/down"])  # answers kept; unknown isn't
+        for r in ("gh-pub", "gh-priv", "gh-down"):
+            del self.ctx.cfg.data["repos"][r]
         # the road to publication: what still stands between a direction and a record the director publishes
         from mc.labs import publication_road
         road = publication_road("lab", d, self.ctx.db.sessions(), set())
@@ -1801,13 +1853,17 @@ class MCTest(unittest.IsolatedAsyncioTestCase):
         codes[0] = 201
         h = {"Authorization": f"Bearer {self.ctx.cfg.token()}", "X-MC": "1"}
         st = await (await self.client.get("/api/push", headers=h)).json()
+        r = await self.client.post("/api/push/subscribe", json={"subscription": sub}, headers=h)
+        self.assertEqual(r.status, 403)  # (2026-11-29) the token, which agents can read, can't subscribe a device
+        h = {"Cookie": f"mc_session={self.ctx.cfg.director_secret()}", "Sec-Fetch-Site": "same-origin", "Sec-Fetch-Mode": "cors",
+             "X-MC": "1"}
         self.assertEqual(len(push.unb64u(st["key"])), 65)  # an uncompressed P-256 public key
         r = await self.client.post("/api/push/subscribe", json={"subscription": sub}, headers=h)
         self.assertEqual(len((await r.json())["devices"]), 1)
         r = await self.client.post("/api/push/settings", json={"quiet": "nonsense"}, headers=h)
         self.assertEqual(r.status, 400)
         r = await self.client.post("/api/push/test", json={}, headers=h)
-        self.assertEqual((await r.json())["sent"], {"push.example": 201})
+        self.assertEqual((await r.json())["sent"], {"push.example …le/abc": 201})
         self.assertEqual(got[-1]["body"], "Notifications work on this device.")
 
     async def test_kernel_check_cut_off_by_restart_runs_again(self):
@@ -1962,9 +2018,12 @@ class MCTest(unittest.IsolatedAsyncioTestCase):
              "Verification": "- C1: adversarial audit by Fable, confirmed\n- C2: evidence reproduction, confirmed\n"
                              "- C2: formalization (Lean kernel check), confirmed\n- C3: audit planned"}}
         fc = [{"claim": "Q-9:C2", "scope": "part"}, {"claim": "Q-9:C3", "scope": "full"}]
+        # (2026-11-29) a confirmed kernel check without a confirmed statement audit is "kernel", not yet Lean-checked
         self.assertEqual(claim_axes(q, fc), {"C1": {"informal": True, "computational": False, "formal": None},
-                                             "C2": {"informal": False, "computational": True, "formal": "part"},
+                                             "C2": {"informal": False, "computational": True, "formal": "kernel"},
                                              "C3": {"informal": False, "computational": False, "formal": "registered"}})
+        q["sections"]["Verification"] += "\n- C2: statement audit (Claude), confirmed"
+        self.assertEqual(claim_axes(q, fc)["C2"]["formal"], "part")
 
     async def test_scorecard(self):
         """Each lab's last 7 days against the 7 before, from the registry's git history, the event log, the ledger, the
@@ -2194,6 +2253,17 @@ class MCTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set((await r.json())["fields"]), {"advisor.model", "lab_checks.audit.provider"})
         await c.post("/api/limits", json={"changes": {"gates.disk_gb": None}}, headers=self.browser())  # back to the default
         self.assertEqual(m.gate_value("disk_gb"), 20)
+        self.assertEqual(set(view["models"]), {"claude", "codex"})  # the model settings pick from these lists
+        # launches a day: 0 is no cap, like every count limit; a lab's own 0 overrides the platform's number
+        self.assertEqual(m.availability("lab")["launches"]["cap"], 4)
+        r = await c.post("/api/limits", json={"changes": {"autopilot.max_per_day": 0}}, headers=self.browser())
+        self.assertEqual(r.status, 200)
+        self.assertEqual((m.daily_cap("lab"), m.availability("lab")["launches"]["frees"]), (None, None))
+        await c.post("/api/limits", json={"changes": {"autopilot.max_per_day": 3}}, headers=self.browser())
+        cfg.data["projects"]["lab"].setdefault("lab", {})["max_per_day"] = 0
+        self.assertIsNone(m.daily_cap("lab"))
+        cfg.data["projects"]["lab"]["lab"].pop("max_per_day")
+        self.assertEqual(m.daily_cap("lab"), 3)
 
     def _research_repo(self, name: str) -> Path:
         """Existing research elsewhere on the director's machine: a repository with content on `main`."""
@@ -2398,7 +2468,14 @@ class MCTest(unittest.IsolatedAsyncioTestCase):
         # both set up: exactly as before
         self.assertEqual(m.providers_on(), ["codex", "claude"])
         self.assertEqual(run("task", "Q-001"), {"provider": "codex", "model": None, "same_family": False, "held": None})
-        self.assertEqual(run("check", "Q-001", "audit"), {"provider": "claude", "model": "claude-fable-5-1", "same_family": False, "held": None})
+        self.assertEqual(run("check", "Q-001", "audit"), {"provider": "claude", "model": "claude-fable-5-2", "same_family": False, "held": None})
+        # a retired model runs as its replacement: a step queued naming Fable 5.1, the configured list, a new step
+        self.assertEqual(run("check", "Q-001", "audit", model="claude-fable-5-1")["model"], "claude-fable-5-2")
+        claude = self.ctx.cfg.data["providers"]["claude"]
+        kept, claude["models"] = claude.get("models"), ["default", "opus", "claude-fable-5-1"]  # a config from before 5.2
+        self.assertEqual(self.m.models("claude"), ["opus", "claude-fable-5-2"])
+        claude["models"] = kept
+        self.assertEqual(self.m._step_model("claude", "claude-fable-5-1"), ("claude", "claude-fable-5-2"))
         self.assertEqual(m.default_provider("claude"), ("claude", ""))
         st = (await m.start_steward("lab", labs, "codex"))["session"]
         await self.until(lambda: self.status(st) == "idle")
@@ -2409,7 +2486,7 @@ class MCTest(unittest.IsolatedAsyncioTestCase):
         r = m.step_runner("lab", "task", "Q-001")
         self.assertEqual((r["provider"], r["model"], r["same_family"], r["held"]), ("claude", None, False, None))
         self.assertIn("ChatGPT isn't set up on this installation, so it runs on Claude", r["note"])
-        self.assertEqual(run("check", "Q-001", "audit"), {"provider": "claude", "model": "claude-fable-5-1", "same_family": True, "held": None})
+        self.assertEqual(run("check", "Q-001", "audit"), {"provider": "claude", "model": "claude-fable-5-2", "same_family": True, "held": None})
         it = m.queue_from_steward(st, labs, "task", "Q-001", "Write the section")["queued"]
         self.assertEqual(m.item_block("lab", it, q1, gate=False)[:2], (None, "claude"))
         named = m.queue_from_steward(st, labs, "task", "Q-002", "A proof consult", model="gpt-6.2-astra")["queued"]
@@ -2424,7 +2501,7 @@ class MCTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("runs on Claude", started["provider_note"])
         chk = (await m.lab_check("lab", labs, "Q-001", "audit", focus="C1"))["session"]
         s = db.session(chk)
-        self.assertEqual((s["provider"], s["model"]), ("claude", "claude-fable-5-1"))
+        self.assertEqual((s["provider"], s["model"]), ("claude", "claude-fable-5-2"))
         self.assertIn(SAME_FAMILY, s["title"])
         self.assertIn(SAME_FAMILY_NOTE, db.events(chk)[0]["data"]["text"])  # the brief
         await self.until(lambda: any(e["kind"] == "verdict" for e in db.events(chk)))
@@ -2452,7 +2529,7 @@ class MCTest(unittest.IsolatedAsyncioTestCase):
         r = m.step_runner("lab", "check", "Q-001", "audit")
         self.assertEqual((r["provider"], r["model"], r["same_family"], r["held"]), ("codex", None, True, None))
         self.assertIn("Claude isn't set up on this installation, so it runs on ChatGPT", r["note"])
-        self.assertIn("it names claude-fable-5-1, a Claude model", run("check", "Q-001", "audit", model="claude-fable-5-1")["held"])
+        self.assertIn("it names claude-fable-5-2, a Claude model", run("check", "Q-001", "audit", model="claude-fable-5-1")["held"])
         self.assertEqual(m.default_provider("claude")[0], "codex")  # the steward's default
         a = await m.ask_advisor("How are the labs doing?")
         self.assertEqual((a["provider"], a["mode"], a["model"]), ("codex", "read-only", None))
@@ -2493,6 +2570,449 @@ class MCTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(compute._command(str(self.tmp / "go.sh")), ["sh", str(self.tmp / "go.sh")])
         with self.assertRaises(ValueError):
             c.act("worker_start")  # nothing configured: a plain refusal, nothing launched
+
+
+    # ---- the 2026-11-29 review: each test below failed before its fix ---------------------------------------------
+    async def test_restart_before_a_thread_opened_requeues_the_step(self):
+        """A restart that cuts a step's session off while it is still starting (no provider thread yet) leaves it idle.
+        The step goes round again in a new session with its brief, as a start failure: it isn't "resumed" with only the
+        carry-on message (which the Claude agent got with no brief, and Codex refused), and spends no resume."""
+        from unittest import mock
+        db, now = self.ctx.db, time.time()
+        for sid, prov in (("r-claude", "claude"), ("r-codex", "codex")):
+            db.add_session({"id": sid, "provider": prov, "status": "starting", "project": "lab", "title": "t", "created": now,
+                            "updated": now, "relation": "investigation", "target": "lab:lab:Q-001", "archived": 0})
+        db.set_state("work_queue", [{"id": f"s-{p}", "lab": "lab", "question": "Q-001", "kind": "task", "text": "the brief",
+                                     "status": "started", "session": f"r-{p}", "added": now, "history": []} for p in ("claude", "codex")])
+        with mock.patch.object(self.m, "send", new=mock.AsyncMock()) as sent:
+            self.m.recover()
+            self.m.reconcile("lab", {})
+            await asyncio.sleep(0.2)
+        self.assertEqual(sent.await_count, 0)
+        self.assertEqual([(i["status"], int(i.get("attempts") or 0), i.get("start_fails")) for i in self.m.queue("lab")],
+                         [("queued", 0, 1), ("queued", 0, 1)])
+        db.set_state("work_queue", [])
+
+    async def test_codex_app_server_death_cuts_its_turns_off(self):
+        """The Codex app-server dying mid-turn (a crash, an out-of-memory kill) left its sessions "running" for good and
+        their steps never resumed. Now they error with the reason, their approvals are cancelled, the step is picked up
+        again, and the next session gets a fresh app-server."""
+        codex = self.m.providers["codex"]
+        slow = (await self.m.create("codex", "HANG60: a long job", project="lab"))["id"]
+        await self.until(lambda: codex.turns.get(slow) and self.status(slow) == "running", timeout=30)
+        asks = (await self.m.create("codex", "run make check", project="lab"))["id"]  # (after: a new repository's first clone)
+        await self.until(lambda: any(a["session"] == asks for a in self.ctx.db.approvals()), timeout=30)
+        now = time.time()
+        self.ctx.db.set_state("work_queue", [{"id": "cx1", "lab": "lab", "question": "Q-001", "kind": "task", "text": "x",
+                                              "status": "started", "session": slow, "added": now, "history": []}])
+        srv = codex.server
+        if sys.platform == "win32":  # the fake runs under a .cmd shim: the process tree dies, as a real crash ends it
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(srv.proc.pid)], capture_output=True)
+        else:
+            srv.proc.kill()
+        await self.until(lambda: self.status(slow) == "error" and self.status(asks) == "error", timeout=20)
+        self.assertIn("app-server stopped", " ".join(e["data"].get("text") or "" for e in self.ctx.db.events(slow) if e["kind"] == "error"))
+        self.assertFalse([a for a in self.ctx.db.approvals() if a["session"] == asks])
+        self.assertEqual((codex.turns, codex.server), ({}, None))
+        self.m.reconcile("lab", {})
+        self.assertEqual(self.m.queue("lab")[0]["status"], "interrupted")  # and the next pass requeues it
+        self.ctx.db.set_state("work_queue", [])
+        nxt = (await self.m.create("codex", "hello again", project="lab"))["id"]
+        await self.until(lambda: self.status(nxt) == "idle", timeout=20)
+        self.assertIsNot(codex.server, srv)
+
+    async def test_codex_reader_survives_malformed_lines(self):
+        """One malformed line (JSON that isn't an object, bytes that aren't UTF-8, an error that's a plain string) used to
+        kill the app-server's reader and silently stop every response. Now it's skipped, and when the stream ends every
+        waiting request fails and the provider hears of it."""
+        import types
+        from mc.providers.codex import AppServer, RPCError
+
+        async def nop(*a):
+            return None
+        exits = []
+        srv = AppServer("codex", nop, nop, exits.append)
+        rd = asyncio.StreamReader()
+        srv.proc = types.SimpleNamespace(stdout=rd, returncode=None)
+        loop = asyncio.get_running_loop()
+        f1, f2, f3 = loop.create_future(), loop.create_future(), loop.create_future()
+        srv.pending.update({1: f1, 2: f2, 3: f3})
+        for line in (b"123\n", b"\xff\xfe not utf-8\n", b"not json\n", b'{"id": 1, "error": "plain string"}\n', b"[1, 2]\n",
+                     b'{"method": "x/y", "params": {}}\n', b'{"id": 2, "result": {"ok": true}}\n'):
+            rd.feed_data(line)
+        rd.feed_eof()
+        await srv._read()
+        self.assertEqual(f2.result(), {"ok": True})
+        with self.assertRaisesRegex(RPCError, "plain string"):
+            f1.result()
+        with self.assertRaisesRegex(RPCError, "exited"):
+            f3.result()
+        self.assertEqual((exits, srv.closed, srv.alive), ([srv], True, False))
+
+    async def test_claude_stream_ending_marks_the_session_errored(self):
+        """A Claude Code process that exits on its own ends the SDK's stream quietly: the dead client stayed live and the
+        session's next message failed. Now the session errors (the queue picks its step up again) and the client goes."""
+        sid = (await self.m.create("claude", "hello", project="lab"))["id"]
+        await self.until(lambda: self.status(sid) == "idle")
+        cp = self.m.providers["claude"]
+        cp.live[sid]["client"].q.put_nowait(None)  # the fake's end of stream: the CLI process exited
+        await self.until(lambda: self.status(sid) == "error")
+        self.assertIn("its process exited", " ".join(e["data"].get("text") or "" for e in self.ctx.db.events(sid) if e["kind"] == "error"))
+        self.assertNotIn(sid, cp.live)
+        await self.m.send(sid, "carry on")  # a new message reconnects it
+        await self.until(lambda: self.status(sid) == "idle")
+
+    async def test_integrity_rules_2026_11_29(self):
+        """Verification and publication rules the review found loose: a failed or inconclusive formalization never reads
+        as Lean-checked, nor a kernel check without a confirmed statement audit; a verdict is the checker's own VERDICT
+        line; a formalization is decided by its own question's theorems; a check's kind survives a rename; the kernel
+        check notices untracked proof files, more ways to skip the kernel, the lakefile and a private Mathlib copy; the
+        leak scan reads UTF-16 and gzip text and refuses archives; a publication's files can't overwrite each other."""
+        from mc import formal
+        from mc.labs import claim_axes, file_clashes, formal_gate, publication_leaks
+        # -- verdicts
+        self.assertEqual(verdict_of("I cannot give VERDICT: confirmed"), "no verdict given")
+        self.assertEqual(verdict_of("Done.\n> **VERDICT: problems found**"), "problems found")
+        self.assertEqual(verdict_of("Done.\n- VERDICT: confirmed"), "confirmed")
+        # -- the Lean axis
+        fc = [{"claim": "Q-9:C1", "scope": "full"}]
+
+        def axis(ver, entries=fc):
+            return claim_axes({"id": "Q-9", "standing": "reviewed", "sections": {"Claims": "C1: a", "Verification": ver}}, entries)["C1"]["formal"]
+        self.assertEqual(axis("- C1: formalization (Codex): problems found; kernel check FAILED"), "registered")
+        self.assertEqual(axis("- C1: formalization (Codex): inconclusive, nothing registered"), "registered")
+        self.assertEqual(axis("- C1: formalization (Codex): confirmed, kernel check passed"), "kernel")
+        both = "- C1: formalization (Codex): confirmed\n- C1: statement audit (Claude): confirmed"
+        self.assertEqual(axis(both), "full")
+        self.assertEqual(axis(both, [{"claim": "Q-9:C1"}]), "part")  # an entry that doesn't say its scope is a part
+        self.assertEqual(axis("- C1: formalization (Codex): confirmed\n- C1: statement audit (Claude): problems found"), "kernel")
+        qs = [{"id": "Q-9", "axes": {"C1": {"formal": "kernel"}}}]
+        self.assertIn("statement audit", formal_gate({"claims": ["Q-9:C1"]}, qs)[0])
+        # -- a formalization's verdict comes from its own question's theorems; its kind isn't read from the title
+        sid, now = "1129-fz0001", time.time()
+        self.ctx.db.add_session({"id": sid, "provider": "codex", "model": "x", "project": "lab", "title": "Renamed by someone",
+                                 "status": "idle", "relation": "verify", "target": "lab:lab:Q-041", "created": now,
+                                 "updated": now, "archived": 0, "check_kind": "formalization"})
+        self.m.emit(sid, "assistant", {"text": "All done.\n\nVERDICT: confirmed"})
+        other = {"claim": "Q-012:C1", "scope": "full", "theorem": "Lab.t", "module": "Lab.A", "ok": True, "axioms": [], "problems": []}
+        self.m.kernel_check = lambda s, pid, only=None: {"ok": True, "entries": [other], "problems": [], "log": ""}
+        self.m._lab_check_done(self.ctx.db.session(sid))
+        await self.until(lambda: self.ctx.db.session(sid)["verdict"] not in (None, "pending"))
+        self.assertEqual(self.ctx.db.session(sid)["verdict"], "inconclusive")  # not the agent's "confirmed"
+        self.assertIn("None of the theorems it checked is registered for Q-041",
+                      " ".join(e["data"].get("text") or "" for e in self.ctx.db.events(sid)))
+        del self.m.kernel_check
+        # -- the source scan: a char literal or raw string can't hide code; the kernel-skipping option by any spelling
+        for src in ("def q := '\"'\ntheorem t : False := sorry\ndef r := \"x\"",
+                    'def p := r"C:\\"\ntheorem t : False := sorry\ndef r := "x"'):
+            self.assertIn("sorry", formal.scan(src), src)
+        self.assertEqual(formal.scan("theorem h' : x = x := rfl\ntheorem g' : y = y := rfl"), [])  # primes are names
+        self.assertIn("a way to skip the kernel's check", formal.scan("set_option «debug».skipKernelTC true in\ntheorem t : 1 = 1 := rfl"))
+        self.assertIn("native_decide (trusts compiled code: adds Lean.ofReduceBool)", formal.scan("example : 2 ^ 10 = 1024 := by decide +native"))
+        lean = self.tmp / "lw" / "lean"
+        (lean / "Lab").mkdir(parents=True)
+        (lean / "Lab" / "A.lean").write_text("public import Lab.B\nimport all Lab.C\n", encoding="utf-8")
+        (lean / "Lab" / "B.lean").write_text("theorem b : True := trivial\n", encoding="utf-8")
+        (lean / "Lab" / "C.lean").write_text("theorem c : True := trivial\n", encoding="utf-8")
+        self.assertEqual(sorted(f.name for f in formal.project_files(lean, "Lab.A")), ["A.lean", "B.lean", "C.lean"])
+        # -- dirty: an untracked proof file counts (ignored files such as .lake don't)
+        wt = lean.parent
+        git(wt, "init", "-q")
+        (wt / ".gitignore").write_text("lean/.lake/\n")
+        (lean / "Lab" / "C.lean").unlink()
+        git(wt, "add", "-A")
+        git(wt, "commit", "-qm", "c")
+        (lean / ".lake").mkdir()
+        (lean / ".lake" / "probe.lean").write_text("x")
+        self.assertFalse(formal._head(wt)[1])
+        (lean / "Lab" / "C.lean").write_text("theorem c : True := trivial\n", encoding="utf-8")
+        self.assertTrue(formal._head(wt)[1])
+        # -- the lakefile and the shared packages
+        (lean / "lakefile.toml").write_text('name = "lab"\n[leanOptions]\n"debug.skipKernelTC" = true\n', encoding="utf-8")
+        (lean / "lean-toolchain").write_text("leanprover/lean4:v4.99.0\n")
+        (lean / "lake-manifest.json").write_text(json.dumps({"packages": []}))
+        res = formal.check(self.tmp, wt, {"lean-toolchain": b"leanprover/lean4:v4.99.0"})
+        self.assertTrue(any("lakefile.toml sets an option that weakens checking" in p for p in res["problems"]), res["problems"])
+        (lean / "lakefile.toml").write_text('name = "lab"\n', encoding="utf-8")
+        formal.store(self.tmp, {"packages": []}).mkdir(parents=True, exist_ok=True)
+        (lean / ".lake" / "packages").mkdir()  # a copy of its own, not the store
+        res = formal.check(self.tmp, wt, {"lean-toolchain": b"leanprover/lean4:v4.99.0"})
+        self.assertTrue(any("isn't the shared, pinned Mathlib" in p for p in res["problems"]), res["problems"])
+        # -- the leak scan reads more than plain UTF-8, and refuses what it can't read
+        import gzip
+        import io
+        import zipfile
+        z = io.BytesIO()
+        with zipfile.ZipFile(z, "w") as zf:
+            zf.writestr("notes.txt", "mail me@example.org")
+        pub = {"files": ["a.txt.gz", "b.txt", "c.zip", "d.png"]}
+        leaks = publication_leaks(pub, [], {"a.txt.gz": gzip.compress(b"mail me@example.org"), "b.txt": "mail me@example.org".encode("utf-16"),
+                                            "c.zip": z.getvalue(), "d.png": b"\x89PNG\r\n\x1a\n\x00\x00"})
+        for f in ("a.txt.gz", "b.txt"):
+            self.assertTrue(any(x.startswith(f + ":") and "email" in x for x in leaks), (f, leaks))
+        self.assertTrue(any(x.startswith("c.zip: an archive") for x in leaks), leaks)
+        self.assertFalse([x for x in leaks if x.startswith("d.png")])  # an image: type and size only
+        # -- a publication's files side by side
+        self.assertIn("x/check.py and y/check.py", file_clashes(["x/check.py", "y/check.py", "z.md"]))
+        self.assertIn("README.md is generated", file_clashes(["notes/README.md"]))
+        self.assertIsNone(file_clashes(["a/one.py", "b/two.py"]))
+
+    async def test_one_server_per_data_folder(self):
+        """A second server on the same data folder exits before its startup recovery: that recovery would mark the first
+        one's running sessions idle, interrupt their steps and cancel their approvals."""
+        import mc.__main__ as main
+        home = self.tmp / "one-home"
+        main.single_instance(home)
+        held = main._INSTANCE
+        try:
+            self.assertIsNotNone(held)
+            with self.assertRaises(SystemExit):
+                main.single_instance(home)
+            self.assertIs(main._INSTANCE, held)
+        finally:
+            held.close()
+            main._INSTANCE = None
+        main.single_instance(home)  # released when its holder goes: the next start takes it
+        main._INSTANCE.close()
+        main._INSTANCE = None
+
+
+    async def test_the_directors_acts_need_the_directors_browser(self):
+        """Approvals, a lab's decisions and the phone's notification settings are the director's: the token, which agents
+        can read, can't do them (until 2026-11-29 it could: one agent could approve another's command, or its own)."""
+        from unittest import mock
+        tok = {"Authorization": f"Bearer {self.ctx.cfg.token()}", "X-MC": "1"}
+        browser = {"Cookie": f"mc_session={self.ctx.cfg.director_secret()}", "Sec-Fetch-Site": "same-origin",
+                   "Sec-Fetch-Mode": "cors", "X-MC": "1"}
+        sid = (await self.m.create("codex", "run make check", project="lab"))["id"]
+        await self.until(lambda: any(a["session"] == sid for a in self.ctx.db.approvals()), timeout=30)
+        aid = next(a["id"] for a in self.ctx.db.approvals() if a["session"] == sid)
+        for path, b in ((f"/api/approvals/{aid}", {"decision": "approve"}), ("/api/labs/lab/decide", {"title": "x", "answer": "yes"}),
+                        ("/api/labs/lab/clarify", {"title": "x"}), ("/api/push/test", {}), ("/api/push/settings", {})):
+            r = await self.client.post(path, json=b, headers=tok)
+            self.assertEqual(r.status, 403, path)
+        self.assertTrue(any(a["id"] == aid for a in self.ctx.db.approvals()))  # still pending
+        r = await self.client.post(f"/api/approvals/{aid}", json={"decision": "approve"}, headers=browser)
+        self.assertEqual(r.status, 200)
+        await self.until(lambda: self.status(sid) == "idle", timeout=30)
+
+    async def test_a_queued_message_survives_a_crash_mid_delivery(self):
+        """A queued follow-up stays in the saved queue until the provider has it: a crash during the hand-off used to lose
+        it (it was taken off first). After the restart it's sent again, once."""
+        from unittest import mock
+        sid = (await self.m.create("claude", "hello", project="lab"))["id"]
+        await self.until(lambda: self.status(sid) == "idle")
+        self.m.queues[sid] = [{"text": "the follow-up", "via": None, "ts": time.time()}]
+        self.m._save_msgs()
+        cp, hang = self.m.providers["claude"], asyncio.Event()
+
+        async def stuck(s, text):
+            await hang.wait()
+        with mock.patch.object(cp, "send", side_effect=stuck):
+            t = asyncio.create_task(self.m._send_queued(self.ctx.db.session(sid)))
+            await asyncio.sleep(0.2)
+            saved = self.ctx.db.get_state("msg_queue", {}).get(sid) or []
+            self.assertEqual([m["text"] for m in saved], ["the follow-up"])  # still saved while it's being handed over
+            self.assertTrue(await self.m._send_queued(self.ctx.db.session(sid)))  # a second pass doesn't send it twice
+        # the process dies here: nothing after the hand-off runs. A new process (another _boot) reads the saved queue.
+        t.cancel()
+        self.m.queues = {sid: [dict(m, sending="an-earlier-process") for m in saved]}
+        self.m._save_msgs()
+        sent = []
+
+        async def ok(s, text):
+            sent.append(text)
+        with mock.patch.object(cp, "send", side_effect=ok):
+            self.ctx.db.update_session(sid, updated=time.time() - 120)
+            await self.m.flush_queues()
+        self.assertEqual(sent, ["the follow-up"])
+        self.assertFalse(self.ctx.db.get_state("msg_queue", {}).get(sid))
+        self.assertIn("cut off mid-delivery", " ".join(e["data"].get("text") or "" for e in self.ctx.db.events(sid)))
+
+    async def test_a_restart_adopts_exactly_the_steps_own_session(self):
+        """The launch reservation names the session id chosen before the launch, so a restart adopts exactly that session.
+        It used to match by question, kind and time, so two steps on one question launched together could swap."""
+        db, now = self.ctx.db, time.time()
+        for sid, t in (("1129-bbbbbb", now + 1), ("1129-aaaaaa", now + 2)):  # B's session was created first
+            db.add_session({"id": sid, "provider": "claude", "status": "idle", "project": "lab", "title": "t", "created": t,
+                            "updated": t, "relation": "investigation", "target": "lab:lab:Q-001", "archived": 0, "ref": "r"})
+        db.set_state("work_queue", [
+            {"id": "A", "lab": "lab", "question": "Q-001", "kind": "task", "text": "a", "status": "queued", "added": now,
+             "history": [], "launching": {"ts": now, "by": "queue", "session": "1129-aaaaaa"}},
+            {"id": "B", "lab": "lab", "question": "Q-001", "kind": "task", "text": "b", "status": "queued", "added": now,
+             "history": [], "launching": {"ts": now, "by": "queue", "session": "1129-bbbbbb"}}])
+        self.m.recover()
+        got = {i["id"]: i.get("session") for i in self.m.queue("lab")}
+        self.assertEqual(got, {"A": "1129-aaaaaa", "B": "1129-bbbbbb"})
+        # the archive keeps every step (it was capped at 5,000, though "steps are never deleted")
+        old = time.time() - 30 * 86400
+        db.set_state("work_archive", [{"id": f"x{k}", "status": "done", "closed": old, "added": old} for k in range(5000)])
+        db.set_state("work_queue", [{"id": "late", "lab": "lab", "question": "Q-001", "kind": "task", "text": "c", "status": "done",
+                                     "added": old, "closed": old, "history": []}])
+        self.m._save_queue(db.get_state("work_queue", []))
+        self.assertEqual(len(db.get_state("work_archive", [])), 5001)
+        db.set_state("work_queue", [])
+        db.set_state("work_archive", [])
+
+    async def test_kernel_check_commits_lean_first_and_old_logs_go(self):
+        """Before a kernel check Spider Lab commits the formalization's lean/ files, so the verdict names a commit holding
+        them; a check whose lean/ still has uncommitted changes isn't confirmed. Old logs go, each session's newest stays."""
+        from mc import formal
+        wt = self.tmp / "klean"
+        (wt / "lean" / "Lab").mkdir(parents=True)
+        git(wt, "init", "-q")
+        (wt / ".gitignore").write_text("lean/.lake/\n")
+        (wt / "lean" / "Lab" / "A.lean").write_text("theorem a : True := trivial\n")
+        git(wt, "add", "-A")
+        git(wt, "commit", "-qm", "start")
+        (wt / "lean" / "Lab" / "B.lean").write_text("theorem b : True := trivial\n")  # never git-added by the agent
+        (wt / "lean" / ".lake").mkdir()
+        (wt / "lean" / ".lake" / "build.olean").write_text("x")
+        (wt / "notes.md").write_text("outside lean/: not Spider Lab's to commit\n")
+        self.assertTrue(formal._lean_dirty(wt))
+        self.assertTrue(formal.commit_lean(wt))
+        self.assertFalse(formal._lean_dirty(wt))
+        self.assertIn("lean/Lab/B.lean", git(wt, "show", "--name-only", "--format=", "HEAD"))
+        self.assertNotIn("notes.md", git(wt, "show", "--name-only", "--format=", "HEAD"))
+        self.assertIsNone(formal.commit_lean(wt))  # nothing left to commit
+        logs = self.tmp / "klogs"
+        logs.mkdir()
+        old = time.time() - 20 * 86400
+        for name, t in (("1128-aaaaaa-20261109-010101.log.gz", old), ("1128-aaaaaa-20261110-010101.log.gz", old + 10),
+                        ("1128-bbbbbb-20261109-010101.log.gz", old), ("1129-cccccc-20261129-010101.log.gz", time.time())):
+            (logs / name).write_text("x")
+            os.utime(logs / name, (t, t))
+        self.assertEqual(formal.prune_logs(logs, 14), ["1128-aaaaaa-20261109-010101.log.gz"])
+        self.assertEqual(sorted(x.name for x in logs.iterdir()), ["1128-aaaaaa-20261110-010101.log.gz",
+                                                                  "1128-bbbbbb-20261109-010101.log.gz", "1129-cccccc-20261129-010101.log.gz"])
+        # a check that passed while lean/ had changes no commit holds isn't confirmed
+        sid, now = "1129-fz0002", time.time()
+        self.ctx.db.add_session({"id": sid, "provider": "codex", "model": "x", "project": "lab", "title": "Formalization: Q-001",
+                                 "status": "idle", "relation": "verify", "target": "lab:lab:Q-001", "created": now, "updated": now,
+                                 "archived": 0, "check_kind": "formalization"})
+        self.m.emit(sid, "assistant", {"text": "Done.\n\nVERDICT: confirmed"})
+        mine = {"claim": "Q-001:C1", "scope": "full", "theorem": "Lab.a", "module": "Lab.A", "ok": True, "axioms": [], "problems": []}
+        self.m.kernel_check = lambda s, pid, only=None: {"ok": True, "entries": [mine], "problems": [], "log": "", "lean_dirty": True}
+        self.m._lab_check_done(self.ctx.db.session(sid))
+        await self.until(lambda: self.ctx.db.session(sid)["verdict"] not in (None, "pending"))
+        self.assertEqual(self.ctx.db.session(sid)["verdict"], "inconclusive")
+        del self.m.kernel_check
+
+
+    async def test_a_login_link_goes_only_to_the_directors_devices(self):
+        """The login screen's "send a login link": a one-time link, by push, only to the registered devices; it logs that
+        device in as the director once, within ten minutes, and at most one goes out a minute."""
+        import re as re_
+        n, got = self.ctx.notifier, []
+        n.sender = lambda s, msg, vapid, **kw: got.append(msg) or 201
+        plain = {"X-MC": "1"}
+        r = await self.client.post("/api/login/link", json={}, headers=plain)
+        self.assertEqual(r.status, 400)  # no device registered: nowhere to send it
+        n.subscribe({"endpoint": "https://push.example/phone", "keys": {"p256dh": "x", "auth": "y"}}, "iPhone")
+        n.subscribe({"endpoint": "https://push.example/phone2", "keys": {"p256dh": "x", "auth": "y"}}, "iPhone")
+        r = await self.client.post("/api/login/link", json={}, headers=plain)  # no login needed to ask for one
+        self.assertEqual((r.status, (await r.json())["devices"]), (200, 2))  # two devices on one push host: both counted
+        self.assertNotIn("login=", await r.text())  # the link only goes to the device, never back to whoever asked
+        code = re_.search(r"#login=([\w-]+)", got[-1]["url"]).group(1)
+        r = await self.client.post("/api/login/link", json={}, headers=plain)
+        self.assertEqual(r.status, 429)  # one a minute
+        r = await self.client.post("/api/login", json={"link": "not-the-code"}, headers=plain)
+        self.assertEqual(r.status, 401)
+        r = await self.client.post("/api/login", json={"link": code}, headers=plain)
+        self.assertEqual((r.status, (await r.json())["director"]), (200, True))
+        self.assertEqual(r.cookies["mc_session"].value, self.ctx.cfg.director_secret())
+        r = await self.client.post("/api/login", json={"link": code}, headers=plain)
+        self.assertEqual(r.status, 401)  # once only
+        n.unsubscribe("https://push.example/phone")
+        n.unsubscribe("https://push.example/phone2")
+
+
+    async def test_pushes_record_what_the_service_said(self):
+        """Every push records what the push service answered (the Notifications panel shows it), a subscription the
+        service calls gone is forgotten, and each push has its own tag, so it alerts instead of silently replacing an
+        earlier one of its kind."""
+        n, sent = self.ctx.notifier, []
+        n.sender = lambda s, msg, vapid, **kw: sent.append((s["endpoint"], msg["tag"])) or (410 if s["endpoint"].endswith("old") else 201)
+        for ep in ("https://web.push.apple.com/old", "https://web.push.apple.com/new"):
+            n.subscribe({"endpoint": ep, "keys": {"p256dh": "x", "auth": "y"}}, "iPhone")
+        self.assertEqual(n.deliver({"title": "One", "tag": "decision"}),  # each device on its own, though they share a host
+                         {"web.push.apple.com …om/old": 410, "web.push.apple.com …om/new": 201})
+        self.assertEqual([x["endpoint"] for x in n.subscriptions()], ["https://web.push.apple.com/new"])  # the gone one is dropped
+        n.deliver({"title": "Two", "tag": "decision"})
+        tags = [t for ep, t in sent if ep.endswith("new")]
+        self.assertEqual(len(set(tags)), 2)  # two decisions, two tags
+        self.assertTrue(all(t.startswith("decision-") for t in tags))
+        res = n.status()["results"]
+        self.assertEqual([(r["what"], r["code"]) for r in res], [("One", 410), ("One", 201), ("Two", 201)])
+        n.unsubscribe("https://web.push.apple.com/new")
+
+
+    async def test_the_database_is_backed_up_daily(self):
+        """mc.db and research.db are snapshotted once a day (consistent, integrity-checked, gzipped; three of each kept
+        in private/) and copied to the
+        remote folder with its hash checked there (the newest 14 plus one a week for 8 weeks kept); a failure is pushed
+        to the director once a day and retried after a few hours, and the local copies stay."""
+        import gzip as gzip_
+        import sqlite3 as sqlite3_
+        from mc import backup
+
+        class Folder:  # stands in for the SSH remote
+            def __init__(s):
+                s.files, s.fail = {}, None
+
+            def put(s, path, sha):
+                if s.fail:
+                    raise RuntimeError(s.fail)
+                s.files[path.name] = sha
+
+            def list(s):
+                return list(s.files)
+
+            def remove(s, names):
+                for n in names:
+                    s.files.pop(n)
+        far, db, home = Folder(), self.ctx.db, self.ctx.cfg.dir
+        local = home / "private" / "backups"
+        db.set_state("probe", {"x": 1})
+        t0 = time.mktime((2026, 11, 2, 12, 0, 0, 0, 0, -1))  # a Monday, noon
+        res = backup.tick(self.ctx.cfg, db, None, now=t0, remote=far)
+        self.assertTrue(res["ok"], res)
+        raw = self.tmp / "restored.db"
+        mc_file = next(f for f in res["files"] if f.startswith("mc-"))
+        self.assertEqual(sorted(f[:f.index("-")] for f in res["files"]), ["mc", "research"])
+        raw.write_bytes(gzip_.decompress((local / mc_file).read_bytes()))
+        c = sqlite3_.connect(raw)
+        self.assertIn('"x": 1', c.execute("select value from state where key='probe'").fetchone()[0])  # it restores
+        c.close()
+        self.assertEqual(far.files, {f: x["sha256"] for f, x in res["files"].items()})
+        self.assertIsNone(backup.tick(self.ctx.cfg, db, None, now=t0 + 3600, remote=far))  # once a day
+        for day in range(1, 60):  # to Thursday 31 December
+            self.assertTrue(backup.tick(self.ctx.cfg, db, None, now=t0 + day * 86400, remote=far)["ok"])
+        self.assertEqual((len(list(local.glob("mc-*.db.gz"))), len(list(local.glob("research-*.db.gz")))), (3, 3))
+        self.assertEqual(len([n for n in far.files if n.startswith("research-")]), 19)
+        days = sorted(n[3:11] for n in far.files if n.startswith("mc-"))
+        self.assertEqual(days[-14:], [f"202612{d:02d}" for d in range(18, 32)])  # the newest 14
+        self.assertEqual(days[:-14], ["20261115", "20261122", "20261129", "20261206", "20261213"])  # weeks' last, 8 weeks
+        # a failure: pushed once (today), retried after three hours, the local copies kept
+        n, got = self.ctx.notifier, []
+        n.sender = lambda s, msg, vapid, **kw: got.append(msg) or 201
+        n.subscribe({"endpoint": "https://push.example/backup", "keys": {"p256dh": "x", "auth": "y"}}, "iPhone")
+        far.fail, t1 = "ssh 10.0.0.9: Connection timed out", t0 + 61 * 86400
+        res = backup.tick(self.ctx.cfg, db, n, now=t1, remote=far)
+        self.assertFalse(res["ok"])
+        self.assertIn("Connection timed out", res["error"])
+        self.assertIsNone(backup.tick(self.ctx.cfg, db, n, now=t1 + 3600, remote=far))  # not again within 3 hours
+        self.assertFalse(backup.tick(self.ctx.cfg, db, n, now=t1 + 4 * 3600, remote=far)["ok"])
+        issues = [p for p in db.get_state("notify_pending", []) if "backup failed" in p["text"]]
+        self.assertEqual(len(issues), 1)  # one push for the day, not one per try
+        self.assertEqual(len(list(local.glob("mc-*.db.gz"))), 3)
+        far.fail = None
+        self.assertTrue(backup.tick(self.ctx.cfg, db, n, now=t1 + 8 * 3600, remote=far)["ok"])
+        self.assertEqual(db.get_state("backup_status")["ok"], True)
+        n.unsubscribe("https://push.example/backup")
+        self.assertEqual(backup.keep(["notes.txt", "mc-20261101-0300.db.gz"], 14, 8), {"mc-20261101-0300.db.gz"})
+        with self.assertRaises(ValueError):
+            backup.SSHRemote("host:relative/dir")
 
 
 if __name__ == "__main__":

@@ -42,11 +42,15 @@ on a question's page.
     "theorem": "Lab.Q012.instance7", "module": "Lab.Q012.Instance7"}]
   ```
 
-- `scope` is `full` when the theorem is the whole claim, and `part` when it is a stated part of it.
+- `scope` is `full` when the theorem is the whole claim, and `part` when it is a stated part of it. An entry that
+  doesn't say is read as a part.
 - Its verdict is the kernel check of its worktree, run when its turn ends:
-  - `confirmed`: every registered theorem passed;
+  - `confirmed`: every registered theorem passed, and at least one of them is registered for the question it was
+    queued on;
   - `problems found`: one or more failed;
-  - `inconclusive`: nothing was registered.
+  - `inconclusive`: nothing was registered, or nothing for its own question (the worktree also carries other
+    questions' theorems; passing those confirms nothing about this one), or the build ran out of memory or time.
+- Its kind is recorded when its session is created, so renaming the session doesn't skip the kernel check.
 - The defaults run it on Codex.
 
 **`statement`**
@@ -74,9 +78,24 @@ For each registered theorem:
   - an `axiom`, `opaque` or `unsafe` declaration;
   - `native_decide` (it trusts compiled code and adds `Lean.ofReduceBool`);
   - `implemented_by` or `extern`;
-  - an option that weakens checking.
+  - an option that weakens checking, by any spelling (`debug.*`, `«debug».skipKernelTC`, `trust`), the name
+    `skipKernelTC` or `addDeclWithoutChecking` anywhere, and `decide +native`.
+
+  The scan follows every import form (`public`, `private` and `meta import`, `import all`), and a char literal such
+  as `'"'` or a raw string can't hide code from it.
+- **A clean lakefile.** `lakefile.lean` / `lakefile.toml` set no option that weakens checking (`leanOptions`,
+  `moreLeanArgs`, `-D` flags).
+- **The shared Mathlib.** `lean/.lake/packages` must be the shared store for the pins (the junction made with the
+  worktree), not a copy of the session's own.
 - **A clean build.** The project's own build output is cleared, then `lake build +<module>` must succeed.
-- **Only standard axioms.** `#print axioms <theorem>` must list only `propext`, `Classical.choice` and `Quot.sound`.
+- **Only standard axioms.** `#print axioms <theorem>` must list only `propext`, `Classical.choice` and `Quot.sound`,
+  and the axiom check must finish: one that errors, or stops for want of memory or time, doesn't pass.
+- **A commit, not a working tree.** Spider Lab first commits the worktree's `lean/` files (build output aside) in a
+  commit of its own, so what the check vouches for is in a commit, and pushed with the session's work. A check that passes
+  while `lean/` still has changes no commit holds (the commit couldn't be made) is `inconclusive`, never `confirmed`.
+- **The commit it checked.** The result records the worktree's commit, and marks it dirty when a tracked file changed or
+  a file under `lean/` isn't tracked (a proof never `git add`ed builds, but isn't in the commit): the verdict then covers
+  the working tree, not the commit, and says so.
 
 The result goes to the steward with the agent's report, and is shown in the session as "Kernel check: passed/FAILED"
 with each theorem's axioms.
@@ -94,8 +113,12 @@ Each claim on the Lab page shows three separate marks:
 
 - **proof checked**: a blind derivation or adversarial audit completed;
 - **re-run**: an evidence reproduction completed;
-- **Lean**: shows "Lean ✓" or "Lean, part" once a completed formalization check names the claim, and "Lean, listed"
-  while a theorem is registered but no check has been recorded yet.
+- **Lean**: "✓ Lean" (or "Lean, parts" for a `part`) once a formalization **and** a statement audit naming the claim
+  are recorded as confirmed; "Lean, kernel only" when only the formalization is; "Lean, listed" while a theorem is
+  registered but no passing check is recorded. A line recording problems found, inconclusive or failed never counts.
+  (Until 2026-11-29 any completed formalization line did, so a failed kernel check read as "✓ Lean" and passed the
+  publication gate.) The publication gate for a lab that formalizes before publishing needs "✓ Lean", or the record's
+  `formal_exception`.
 
 They never stand in for each other.
 
@@ -105,6 +128,11 @@ They never stand in for each other.
   Euler's formula. The statement audit has to judge that definition, and the module's docstring must say that its
   equivalence to topological planarity is not proved there.
 - **The kernel check trusts Lake and the Lean binaries at the pinned version.** It doesn't re-check the environment
-  with `lean4checker`. Adding that is a possible next step.
+  with `lean4checker`, so a metaprogram that adds a declaration without the kernel by a route the source scan doesn't
+  spell out (an option name built at run time, say) isn't caught: the scan is a guard, and `#print axioms` trusts the
+  environment. Replaying the environment with `lean4checker` would make it mechanical; it is the next step.
+- **Logs.** Each check's full build and axiom output is kept, gzip-compressed, in `~/.mission-control/kernel-logs`
+  for 14 days (config `kernel_logs.keep_days`); each session's newest log is always kept. The summary, axioms and commit
+  stay in the session's record regardless.
 - **CPU contention.** A clean build on this PC takes minutes, and longer while the farm and math jobs hold the CPU.
   The check runs once per formalization step, off the event loop.

@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import traceback
 import json
 import os
 import re
@@ -400,7 +401,10 @@ class ClaudeProvider:
                     m.update(sid, usage=usage, ref=msg.session_id or s.get("ref"))
                     if s.get("status") not in ("paused", "ended"):
                         m.set_status(sid, "idle")
-                    await m.turn_ended(sid)
+                    try:
+                        await m.turn_ended(sid)
+                    except Exception:  # noqa: BLE001 - Spider Lab's own bookkeeping failing never stops the session's stream
+                        traceback.print_exc()
                 elif isinstance(msg, RateLimitEvent):
                     i = msg.rate_limit_info
                     m.monitor.claude_rate_limit(rate_limit_reading(i))
@@ -410,9 +414,28 @@ class ClaudeProvider:
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001
-            m.emit(sid, "error", {"text": f"Claude Code session stopped: {e}"})
-            m.set_status(sid, "error", bg=None)  # its background tasks lived in the process that just stopped
-            self.live.pop(sid, None)
+            self._lost(sid, client, f"Claude Code session stopped: {e}")
+            return
+        # The stream ended by itself: the CLI process exited (close() cancels this reader instead). Until 2026-11-29 that
+        # went unnoticed: the dead client stayed live and the session's next message failed with it.
+        self._lost(sid, client, "Claude Code session ended: its process exited")
+
+    def _lost(self, sid: str, client, text: str):
+        """A session's Claude Code process is gone: say so, mark it errored (the work queue picks its step up again), and
+        let go of the client (its process may still be running) unless a newer connection has replaced it."""
+        m = self.manager
+        rt = self.live.get(sid)
+        if rt and rt.get("client") is not client:
+            return  # a newer connection serves this session
+        self.live.pop(sid, None)
+        m.emit(sid, "error", {"text": text})
+        m.set_status(sid, "error", bg=None)  # its background tasks lived in the process that just stopped
+        m.cancel_approvals(sid, "its Claude Code process stopped")
+
+        async def disconnect():
+            with contextlib.suppress(Exception):
+                await client.disconnect()
+        m._spawn(disconnect())
 
     # ---- approvals ---------------------------------------------------------------------------
     async def _can_use_tool(self, sid: str, name: str, inp: dict, ctx):

@@ -49,8 +49,12 @@ SLOW_START = 300  # seconds to wait for thread/start, thread/resume and turn/sta
 class AppServer:
     """One `codex app-server` child process and its JSON-RPC traffic."""
 
-    def __init__(self, exe: str, on_notify, on_request):
+    def __init__(self, exe: str, on_notify, on_request, on_exit=None):
         self.exe, self.on_notify, self.on_request = exe, on_notify, on_request
+        # Called (with this server) when its output stream ends or breaks while the server is in use: the process died,
+        # or the reader can't go on. Not called after stop(), which is a shutdown on purpose.
+        self.on_exit = on_exit
+        self.closed = False  # its reader has stopped: nothing it sends is read any more, so it can't be used
         self.proc = None
         self.ids = itertools.count(1)
         self.pending: dict[int, asyncio.Future] = {}
@@ -74,7 +78,7 @@ class AppServer:
 
     @property
     def alive(self) -> bool:
-        return self.proc is not None and self.proc.returncode is None
+        return self.proc is not None and self.proc.returncode is None and not self.closed
 
     async def _write(self, obj: dict):
         self.proc.stdin.write((json.dumps(obj) + "\n").encode())
@@ -85,12 +89,12 @@ class AppServer:
         timeout = timeout or (SLOW_START if method in ("thread/start", "thread/resume", "turn/start") else 120)
         i = next(self.ids)
         fut = asyncio.get_running_loop().create_future()
-        self.pending[i] = fut
         msg = {"method": method, "id": i}
         if params is not None:
             msg["params"] = params
-        await self._write(msg)
         try:
+            self.pending[i] = fut
+            await self._write(msg)
             return await asyncio.wait_for(fut, timeout)
         except asyncio.TimeoutError:  # (its message is empty: say what happened)
             raise StartTimeout(f"Codex didn't answer {method} within {int(timeout)} s") from None
@@ -104,32 +108,56 @@ class AppServer:
         await self._write({"id": rid, "error": {"code": -32000, "message": error}} if error else {"id": rid, "result": result})
 
     async def _read(self):
-        while True:
-            line = await self.proc.stdout.readline()
-            if not line:
-                break
-            try:
-                msg = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if "id" in msg and ("result" in msg or "error" in msg) and "method" not in msg:
-                fut = self.pending.get(msg["id"])
-                if fut and not fut.done():
-                    if "error" in msg:
-                        fut.set_exception(RPCError((msg["error"] or {}).get("message", "error")))
-                    else:
-                        fut.set_result(msg.get("result"))
-            elif "method" in msg and "id" in msg:
-                asyncio.create_task(self.on_request(msg["id"], msg["method"], msg.get("params") or {}))
-            elif "method" in msg:
+        try:
+            while True:
+                line = await self.proc.stdout.readline()
+                if not line:
+                    break
                 try:
-                    await self.on_notify(msg["method"], msg.get("params") or {})
-                except Exception:  # noqa: BLE001 - one bad notification never stops the stream
+                    msg = json.loads(line)
+                except ValueError:  # not JSON, or not UTF-8 (UnicodeDecodeError is a ValueError too): skipped
+                    continue
+                if not isinstance(msg, dict):  # JSON, but not a JSON-RPC message
+                    continue
+                if "method" in msg and "id" not in msg:  # a notification: awaited here, so they're handled in order
+                    try:
+                        await self.on_notify(msg["method"], msg.get("params") or {})
+                    except Exception:  # noqa: BLE001 - one bad notification never stops the stream
+                        import traceback
+                        traceback.print_exc()
+                    continue
+                try:
+                    self._dispatch(msg)
+                except Exception:  # noqa: BLE001 - one malformed message never stops the stream
                     import traceback
                     traceback.print_exc()
-        for fut in self.pending.values():
-            if not fut.done():
-                fut.set_exception(RPCError("codex app-server exited: " + " | ".join(self.stderr_tail[-3:])))
+        except Exception:  # noqa: BLE001 - the pipe itself broke (e.g. a line over the limit): the server is unusable
+            import traceback
+            traceback.print_exc()
+        finally:
+            self.closed = True
+            for fut in self.pending.values():
+                if not fut.done():
+                    fut.set_exception(RPCError("codex app-server exited: " + " | ".join(self.stderr_tail[-3:])))
+            if self.on_exit:
+                try:
+                    self.on_exit(self)
+                except Exception:  # noqa: BLE001
+                    import traceback
+                    traceback.print_exc()
+
+    def _dispatch(self, msg: dict):
+        """A response (to its pending request), or a request from the server (handled in its own task)."""
+        if "id" in msg and ("result" in msg or "error" in msg) and "method" not in msg:
+            fut = self.pending.get(msg["id"])
+            if fut and not fut.done():
+                if "error" in msg:
+                    err = msg["error"]
+                    fut.set_exception(RPCError((err.get("message") if isinstance(err, dict) else str(err)) or "error"))
+                else:
+                    fut.set_result(msg.get("result"))
+        elif "method" in msg and "id" in msg:
+            asyncio.create_task(self.on_request(msg["id"], msg["method"], msg.get("params") or {}))
 
     async def _read_err(self):
         while True:
@@ -139,10 +167,14 @@ class AppServer:
             self.stderr_tail = (self.stderr_tail + [line.decode(errors="replace").strip()])[-20:]
 
     async def stop(self):
-        if self.alive:
+        self.on_exit = None  # a shutdown on purpose: its sessions aren't cut off (recover() resumes them after a restart)
+        if self.proc is not None and self.proc.returncode is None:
             self.proc.terminate()
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(self.proc.wait(), 10)
+        if self.proc is not None:
+            with contextlib.suppress(Exception):
+                self.proc.stdin.close()
 
 
 class CodexProvider:
@@ -198,10 +230,12 @@ class CodexProvider:
             exe = self.exe()
             if not exe:
                 raise RuntimeError("the codex CLI isn't installed on this machine")
-            self.server = AppServer(exe, self._notify, self._request)
+            if self.server is not None:  # a dead one nobody let go of yet: cut its turns off first
+                self._cut_off(self._take(self.server), "The Codex app-server stopped: this turn was cut off")
+            srv = self.server = AppServer(exe, self._notify, self._request, self._server_exited)
             self.loaded.clear()
-            await self.server.start()
-            self.account = await self.server.request("account/read", {})
+            await srv.start()
+            self.account = await srv.request("account/read", {})
             acct = (self.account or {}).get("account")
             if not acct:
                 self.error = "Codex isn't signed in. On this machine run `codex login` and choose ChatGPT sign-in."
@@ -212,28 +246,61 @@ class CodexProvider:
                 raise RuntimeError(self.error)
             self.error = None
             with contextlib.suppress(Exception):
-                self.models = (await self.server.request("model/list", {"limit": 100}))["data"]
+                self.models = (await srv.request("model/list", {"limit": 100}))["data"]
             await self.refresh_limits()
-            return self.server
+            return srv
 
     async def restart(self, why: str) -> list[str]:
         """Stop the app-server and everything it started, so the next request starts a fresh one (Manager._start_failed
         calls this when sessions keep failing to start). A session whose turn was running is cut off: it's marked
         errored with the reason, so the work queue picks its step up again. Returns those sessions."""
         async with self._lock:
-            srv, self.server = self.server, None
-            cut = list(self.turns)
-            self.turns.clear()
-            self.loaded.clear()
-            if srv and srv.alive:
-                if os.name == "nt":  # its helpers (one per thread) die with it, not left behind
-                    await asyncio.to_thread(subprocess.run, ["taskkill", "/T", "/F", "/PID", str(srv.proc.pid)], capture_output=True)
-                else:
-                    srv.proc.kill()
-                with contextlib.suppress(Exception):
-                    await asyncio.wait_for(srv.proc.wait(), 10)
+            srv = self.server
+            cut = self._take(srv)
+            if srv:
+                await self._kill(srv)
+        return self._cut_off(cut, f"Spider Lab restarted its Codex connection ({why}): this turn was cut off")
+
+    def _server_exited(self, srv: AppServer):
+        """The app-server's stream ended while it was in use (it crashed, was killed, or its output broke). Until
+        2026-11-29 nothing noticed: its sessions stayed "running" and their steps were never picked up again. All of it
+        happens here, before anything else runs, so no request can reach the dead server in between."""
+        if srv is not self.server or self.manager is None:
+            return  # already let go of (a restart, a shutdown, a newer server)
+        tail = " | ".join(srv.stderr_tail[-2:])
+        self._cut_off(self._take(srv), "The Codex app-server stopped" + (f" ({tail[:300]})" if tail else "") + ": this turn was cut off")
+        self.manager._spawn(self._kill(srv))  # its output broke but the process (and its helpers) may still run
+
+    def _take(self, srv: AppServer | None) -> list[str]:
+        """Let go of the current app-server: nothing reaches it any more. The sessions whose turns it was running."""
+        if srv is not None:
+            srv.on_exit = None
+        self.server = None
+        cut = list(self.turns)
+        self.turns.clear()
+        self.loaded.clear()
+        return cut
+
+    async def _kill(self, srv: AppServer):
+        if srv.proc is None:
+            return
+        if srv.proc.returncode is None:
+            if os.name == "nt":  # its helpers (one per thread) die with it, not left behind
+                await asyncio.to_thread(subprocess.run, ["taskkill", "/T", "/F", "/PID", str(srv.proc.pid)], capture_output=True)
+            else:
+                srv.proc.kill()
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(srv.proc.wait(), 10)
+        with contextlib.suppress(Exception):  # its last open pipe: closing it lets asyncio release the process's handles
+            srv.proc.stdin.close()
+
+    def _cut_off(self, cut: list[str], text: str) -> list[str]:
+        """Sessions whose turn was cut off: an error each (so the work queue picks their steps up again), with their
+        pending approvals cancelled and anyone waiting on the turn released."""
         for sid in cut:
-            self.manager.emit(sid, "error", {"text": f"Spider Lab restarted its Codex connection ({why}): this turn was cut off"})
+            self.turn_done.setdefault(sid, asyncio.Event()).set()
+            self.manager.cancel_approvals(sid, "the Codex connection was lost")
+            self.manager.emit(sid, "error", {"text": text})
             self.manager.set_status(sid, "error")
         return cut
 
@@ -298,6 +365,8 @@ class CodexProvider:
 
     async def _turn(self, sid: str, tid: str, text: str):
         self.manager.set_status(sid, "running")
+        if not self.server:
+            raise RuntimeError("the Codex app-server stopped")
         r = await self.server.request("turn/start", {"threadId": tid, "input": [_text(text)]})
         turn = (r or {}).get("turn") or {}
         # A quick turn can complete before this reply is handled: never mark a finished turn active again.

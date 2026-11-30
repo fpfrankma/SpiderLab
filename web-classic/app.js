@@ -1716,7 +1716,7 @@ function flightHtml(only, data) {  // every lab on the Sessions board; one lab (
         for (const [r, c] of Object.entries(n)) if (c > 1) flags.push(`${c} ${r}s running at once on ${k}: check they aren't duplicating each other`);
       }
       if (running.length > (ap.max_concurrent || 2) + 1) flags.push(`${running.length} sessions running at once`);
-      if (ap.enabled && ap.today >= ap.max_per_day) flags.push(`the steward has used all ${ap.max_per_day} of today's launches`);
+      if (ap.enabled && ap.max_per_day && ap.today >= ap.max_per_day) flags.push(`the steward has used all ${ap.max_per_day} of today's launches`);
       for (const x of ap.idle || []) flags.push(`${x.question} is standing still: nothing running${x.hours ? ` for ${x.hours} h` : ""}, no next task recorded, no decision asked. The steward is asked to start or record its next step.`);
       for (const s of ss.filter(stalled)) flags.push(`${s.title} looks stalled`);
       const leftovers = ss.filter((s) => !qid(s) && s.status === "idle" && !busy(s) && !["steward", "tutor"].includes(s.relation) && s.updated < day);
@@ -1735,7 +1735,7 @@ function flightHtml(only, data) {  // every lab on the Sessions board; one lab (
           ${now.length ? `<div class="fl-chips">${now.map(chip).join("")}</div>` : ""}
           ${done.length ? `<details class="fl-done"><summary>${done.length} finished: ${esc(tally(done))}</summary><div class="fl-chips">${done.map(chip).join("")}</div></details>` : ""}</div>`; };
       const rows = [...byQ.entries()].sort(([a], [b]) => (a ? 0 : 1) - (b ? 0 : 1)).map(([k, list]) => qrow(k, list)).join("");
-      return `<div class="fl-lab"><div class="fl-head"><b>${esc(projName(pid))}</b><span class="tiny muted">${running.length} running${ap.enabled ? ` · the steward launched ${ap.today} of ${ap.max_per_day} today` : ""}</span></div>
+      return `<div class="fl-lab"><div class="fl-head"><b>${esc(projName(pid))}</b><span class="tiny muted">${running.length} running${ap.enabled ? ` · the steward launched ${ap.today}${ap.max_per_day ? ` of ${ap.max_per_day}` : ""} today` : ""}</span></div>
         ${flags.length ? `<ul class="fl-flags">${flags.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>` : '<div class="tiny fl-ok">Nothing doubled up or stuck.</div>'}
         ${rows || '<div class="empty">Nothing in the last 24 hours.</div>'}</div>`;
     }).join("")}</section>`;

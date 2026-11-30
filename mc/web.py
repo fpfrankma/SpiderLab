@@ -14,6 +14,7 @@ import hmac
 import io
 import json
 import re
+import secrets
 import time
 from pathlib import Path
 
@@ -45,7 +46,7 @@ def make_app(ctx) -> web.Application:
 
     @web.middleware
     async def guard(req, handler):
-        if req.path.startswith("/api/") and req.path != "/api/login":
+        if req.path.startswith("/api/") and req.path not in ("/api/login", "/api/login/link"):
             if not authed(req):
                 return web.json_response({"error": "login required"}, status=401)
             if req.method in ("POST", "PUT", "DELETE") and req.headers.get("X-MC") != "1":
@@ -105,8 +106,13 @@ def make_app(ctx) -> web.Application:
         but only to ordinary access: exchanging the token for the director session would let any agent do what only
         the director may (publish, the real machines' controls, the research dataset). 2026-11-29 security review."""
         b = await body(req)
-        code = str(b.get("token", ""))
-        if code and hmac.compare_digest(code, director):
+        code, link = str(b.get("token", "")), str(b.get("link") or "")
+        if link and link_codes.pop(link, 0) > time.time():  # a one-time login link (login_link): once, within its time
+            value = director
+        elif link:
+            await asyncio.sleep(1)
+            return j({"error": "that login link has expired or was used already: send a new one"}, 401)
+        elif code and hmac.compare_digest(code, director):
             value = director
         elif code and hmac.compare_digest(code, token):
             value = token  # ordinary access: director actions ask for the login code
@@ -117,6 +123,37 @@ def make_app(ctx) -> web.Application:
         r.set_cookie(COOKIE, value, httponly=True, samesite="Strict", max_age=90 * 86400,
                      secure=req.secure or req.headers.get("X-Forwarded-Proto") == "https")
         return r
+
+    link_codes: dict[str, float] = {}  # one-time login links sent to the director's devices: code -> valid until
+    link_sent = [0.0]
+
+    async def login_link(req):
+        """The login screen's "send a login link to my phone" (2026-11-29: typing the login code on a phone kept failing).
+        A one-time link goes, as a push notification, only to the devices registered for notifications, which only the
+        director's browser can register; it logs that device in as the director once, within 10 minutes. Anyone who can
+        reach this page (the tailnet: the director's devices, and agents on this machine) can ask for one, but only the
+        director's devices receive it, and Spider Lab never shows or logs it. At most one a minute."""
+        now = time.time()
+        if now - link_sent[0] < 60:
+            return j({"error": "a login link went out less than a minute ago: check the phone's notifications"}, 429)
+        n = ctx.notifier
+        if not n or not await asyncio.to_thread(n.subscriptions):
+            return j({"error": "no device is registered for notifications, so there's nowhere to send a link: log in "
+                               "with the login code once and turn notifications on"}, 400)
+        link_sent[0] = now
+        for k, t in list(link_codes.items()):
+            if t < now:
+                link_codes.pop(k, None)
+        code = secrets.token_urlsafe(32)
+        link_codes[code] = now + 600
+        sent = await asyncio.to_thread(n.login_link, f"/#login={code}")
+        ok = sum(1 for c in sent.values() if 200 <= c < 300)
+        if not ok:
+            link_codes.pop(code, None)
+            return j({"error": "the push service didn't take the link for any device (" + ", ".join(f"{h}: {c or 'no connection'}"
+                                                                                           for h, c in sent.items())
+                               + "): turn notifications off and on again in the app, then try again"}, 502)
+        return j({"ok": True, "devices": ok})
 
     # ---- overview ------------------------------------------------------------------------------
     async def state(req):
@@ -333,6 +370,9 @@ def make_app(ctx) -> web.Application:
         return j(projects.read_file(s, req.query.get("path", "")))
 
     async def approval(req):
+        # (2026-11-29 review) the director's answer to an agent's request: never the token, which agents can read, or one
+        # agent could approve another's command (or its own)
+        from_browser(req, "approvals are the director's: they're answered only from his own browser")
         b = await body(req)
         return j(mgr.resolve(req.match_info["aid"], b.get("decision", "decline"), b.get("answer", "")))
 
@@ -455,7 +495,7 @@ def make_app(ctx) -> web.Application:
                   "steward": steward, "checks": {m: mgr.lab_checks(pid, m) for m in mgr.lab_methods(pid)}, "audit": audit,
                   "methods": mgr.lab_methods(pid), "state": state,
                   "autopilot": {"enabled": pid in (ap.get("labs") or []), "today": len([e for e in launched if e.get("by") != "director"]),
-                                "max_per_day": int(own.get("max_per_day") or ap.get("max_per_day", 4)), "max_concurrent": int(own.get("max_concurrent") or ap.get("max_concurrent", 2)),
+                                "max_per_day": mgr.daily_cap(pid), "max_concurrent": int(own.get("max_concurrent") or ap.get("max_concurrent", 2)),
                                 "sessions": [e["session"] for e in launched]},
                   "work": await asyncio.to_thread(work_view, pid) if out.get("available") else None,
                   "publish_to": pc.get("repo") or (re.sub(r"//[^/@]+@", "//", str(pc["url"])) if pc.get("url") else None),
@@ -589,10 +629,12 @@ def make_app(ctx) -> web.Application:
         return j(await mgr.start_steward(req.match_info["pid"], ctx.labs, b.get("provider") or None, b.get("model") or None))
 
     async def lab_decide(req):
+        from_browser(req, "a lab's decisions are the director's: they're answered only from his own browser")
         b = await body(req)
         return j(await mgr.decide(req.match_info["pid"], ctx.labs, b.get("title", ""), b.get("answer", "")))
 
     async def lab_clarify(req):
+        from_browser(req, "a lab's decisions are the director's: only he asks the steward to make one plain")
         b = await body(req)
         return j(await mgr.clarify(req.match_info["pid"], ctx.labs, b.get("title", ""), b.get("note", "")))
 
@@ -645,6 +687,9 @@ def make_app(ctx) -> web.Application:
         return j(await asyncio.to_thread(ctx.notifier.status))
 
     async def push_action(req):
+        # the phone's subscription, its settings and a test push: from the director's browser only (with the token, an
+        # agent could subscribe a device of its own and receive the director's notifications)
+        from_browser(req, "notifications are set up only from the director's own browser")
         act, b, n = req.match_info["action"], await body(req), ctx.notifier
         try:
             if act == "subscribe":
@@ -663,7 +708,7 @@ def make_app(ctx) -> web.Application:
     app = web.Application(middlewares=[guard], client_max_size=4 * 1024 * 1024)
     app.add_routes([
         web.get("/", index), web.get("/classic", classic), web.get("/classic/", classic),
-        web.static("/classic/static", CLASSIC, show_index=False), web.get("/sw.js", service_worker), web.get("/api/login", login_check), web.post("/api/login", login), web.get("/api/state", state),
+        web.static("/classic/static", CLASSIC, show_index=False), web.get("/sw.js", service_worker), web.get("/api/login", login_check), web.post("/api/login", login), web.post("/api/login/link", login_link), web.get("/api/state", state),
         web.get("/api/stream", stream), web.get("/api/usage/ledger", usage_ledger), web.get("/api/scorecard", scorecard_view), web.post("/api/labs/{pid}/publish", lab_publish), web.get("/api/compute", compute), web.get("/api/labs/{pid}/work", work), web.post("/api/labs/{pid}/work", work), web.post("/api/compute", compute), web.post("/api/sessions/{sid}/launch", launch), web.post("/api/sessions/{sid}/resolve", resolve), web.post("/api/labs/{pid}/withdraw", lab_withdraw), web.get("/api/advisor", advisor), web.post("/api/advisor", advisor), web.post("/api/sessions", create), web.post("/api/review", review),
         web.get("/api/claude/local", local_claude), web.post("/api/claude/adopt", adopt), web.get("/api/sessions/{sid}", session),
         web.post("/api/sessions/{sid}/send", send), web.post("/api/sessions/{sid}/upload", upload), web.post("/api/sessions/{sid}/{action}", action),

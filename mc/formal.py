@@ -34,6 +34,7 @@ import re
 import shutil
 import subprocess
 import threading
+import time
 from pathlib import Path
 
 ALLOWED_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
@@ -44,8 +45,14 @@ FORBIDDEN = [
     (re.compile(r"(?m)^\s*(?:@\[[^\]]*\]\s*)?(?:(?:private|protected|noncomputable)\s+)*axiom\b"), "an axiom declaration"),
     (re.compile(r"(?m)^\s*(?:@\[[^\]]*\]\s*)?(?:(?:private|protected|noncomputable|partial)\s+)*(?:unsafe|opaque)\b"), "an unsafe or opaque declaration"),
     (re.compile(r"\bimplemented_by\b|@\[\s*extern\b|\bextern\s+\""), "implemented_by or extern (code the kernel doesn't check)"),
-    (re.compile(r"set_option\s+(?:debug\.\S+|maxRecDepth\s+0|trust\b)"), "an option that weakens checking"),
+    (re.compile(r"set_option\s+(?:«?debug»?\.\S+|maxRecDepth\s+0|«?trust»?\b)"), "an option that weakens checking"),
+    # (2026-11-29 review) the kernel-skipping option by any spelling (an option set from a metaprogram), declarations
+    # added without the kernel, and `decide +native` (native_decide's newer spelling)
+    (re.compile(r"skipKernelTC|addDeclWithoutChecking"), "a way to skip the kernel's check"),
+    (re.compile(r"\bdecide\s*\+\s*native\b|\bnative\s*:=\s*true\b"), "native_decide (trusts compiled code: adds Lean.ofReduceBool)"),
 ]
+# Options in the Lake project's own file that weaken checking (leanOptions, moreLeanArgs, -D flags)
+LAKEFILE_FORBIDDEN = re.compile(r"skipKernelTC|addDeclWithoutChecking|«?debug»?\.|-D\s*«?trust»?\b|\btrust\s*=", re.I)
 # A build that stopped for want of memory or time says nothing about the proofs (2026-11-28: Lean couldn't map Mathlib's
 # .olean files while several builds ran at once, and the same commit passed and failed by turns)
 RESOURCE_RE = re.compile(r"failed to allocate|out of memory|std::bad_alloc|Stack overflow detected|timed out after \d+ s|cannot allocate memory", re.I)
@@ -87,14 +94,27 @@ def link_packages(home: Path, wt: Path) -> str | None:
     if not src.is_dir():
         return f"no shared Mathlib for these pins in {src}"
     dst = lean / ".lake" / "packages"
-    if dst.exists() or dst.is_symlink():
-        return None
+    if dst.exists() or dst.is_symlink():  # it must be the shared store itself: a copy of its own could be anything
+        try:
+            same = Path(os.path.realpath(dst)) == Path(os.path.realpath(src))
+        except OSError:
+            same = False
+        return None if same else (f"lean/.lake/packages isn't the shared, pinned Mathlib ({src}): the check can't vouch for "
+                                  "the dependencies it would build against")
     dst.parent.mkdir(parents=True, exist_ok=True)
     if os.name == "nt":
         r = subprocess.run(["cmd", "/c", "mklink", "/J", str(dst), str(src)], capture_output=True, text=True)
         return None if r.returncode == 0 else f"junction failed: {(r.stderr or r.stdout).strip()}"
     os.symlink(src, dst, target_is_directory=True)
     return None
+
+
+CHAR_LIT = re.compile(r"'(?:\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|.)|[^\\'\n])'")
+RAW_OPEN = re.compile(r'r(#*)"')
+
+
+def _ident_char(c: str) -> bool:
+    return c.isalnum() or c in "_'!?.»"
 
 
 def strip_comments(src: str) -> str:
@@ -112,6 +132,14 @@ def strip_comments(src: str) -> str:
         elif src.startswith("--", i):
             j = src.find("\n", i)
             i = n if j < 0 else j
+        elif src[i] == "'" and (i == 0 or not _ident_char(src[i - 1])) and (m := CHAR_LIT.match(src, i)):
+            out.append("' '")  # a char literal ('"' among them: until 2026-11-29 it opened a "string" that hid code)
+            i = m.end()
+        elif src[i] == "r" and (i == 0 or not _ident_char(src[i - 1])) and (m := RAW_OPEN.match(src, i)):
+            close = '"' + m.group(1)  # r"..." or r#"..."#: no escapes inside
+            j = src.find(close, m.end())
+            out.append('""')
+            i = n if j < 0 else j + len(close)
         elif src[i] == '"':
             j = i + 1
             while j < n and src[j] != '"':
@@ -138,7 +166,8 @@ def project_files(lean: Path, module: str) -> list[Path]:
             continue
         seen.add(m)
         out.append(f)
-        todo += re.findall(r"(?m)^\s*import\s+([\w.]+)", f.read_text(encoding="utf-8", errors="replace"))
+        for line in re.findall(r"(?m)^\s*(?:(?:public|private|meta)\s+)*import\s+(.*)$", f.read_text(encoding="utf-8", errors="replace")):
+            todo += [t.replace("«", "").replace("»", "") for t in line.split("--")[0].split() if t != "all" and re.fullmatch(r"[\w.«»']+", t)]
     return out
 
 
@@ -249,14 +278,67 @@ def _run(args: list[str], cwd: Path, timeout: int, sink: "_Log | None" = None) -
         return 127, str(e)
 
 
+def commit_lean(wt: Path) -> str | None:
+    """Commit the worktree's lean/ files (its own build output aside) before a kernel check, so the check describes a
+    commit and the work it vouches for is what Spider Lab pushes (2026-11-29 review: a check could pass on files no
+    commit held). The new commit's id, or None when there was nothing to commit or it couldn't be made."""
+    if not (wt / "lean").is_dir() or not (wt / ".git").exists():
+        return None
+    try:
+        def g(*a):
+            return subprocess.run(["git", *a], cwd=str(wt), capture_output=True, text=True, timeout=120)
+        g("add", "-A", "--", "lean", ":(exclude)lean/.lake")
+        if g("diff", "--cached", "--quiet", "--", "lean").returncode == 0:
+            return None
+        ident = [] if g("config", "user.email").stdout.strip() else ["-c", "user.name=Spider Lab", "-c", "user.email=mission-control@localhost"]
+        r = g(*ident, "commit", "-q", "-m", "Spider Lab: commit the formalization's lean/ files before its kernel check", "--", "lean")
+        return g("rev-parse", "--short", "HEAD").stdout.strip() or None if r.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def prune_logs(folder: Path, keep_days: float = 14) -> list[str]:
+    """Kernel-check logs older than keep_days go, except each session's newest (2026-11-29: about 500 MB a day, never
+    removed). A check's summary, axioms and commit stay in its session's record either way. The names removed."""
+    if not folder.is_dir():
+        return []
+    logs = sorted(folder.glob("*.log*"), key=lambda p: p.stat().st_mtime, reverse=True)
+    newest, cut, gone = set(), time.time() - keep_days * 86400, []
+    for p in logs:
+        sess = re.match(r"(\d{4}-[0-9a-f]{6})-", p.name)
+        key = sess.group(1) if sess else p.name
+        if key not in newest:
+            newest.add(key)
+            continue
+        if p.stat().st_mtime < cut:
+            p.unlink(missing_ok=True)
+            gone.append(p.name)
+    return gone
+
+
 def _head(wt: Path) -> tuple[str | None, bool]:
-    """The worktree's commit and whether tracked files differ from it (what a kernel check actually checked)."""
+    """The worktree's commit and whether what a kernel check builds differs from it: a tracked file changed, or a file
+    under lean/ that git doesn't track (ignored ones such as .lake aside). Until 2026-11-29 untracked files didn't count,
+    so a proof file never `git add`ed built and passed with the check reading "Checked commit X", a commit without it."""
     try:
         sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(wt), capture_output=True, text=True, timeout=30)
         dirty = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"], cwd=str(wt), capture_output=True, text=True, timeout=60)
+        loose = subprocess.run(["git", "ls-files", "--others", "--exclude-standard", "--", "lean", ":(exclude)lean/.lake"],
+                               cwd=str(wt), capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.TimeoutExpired):
         return None, False
-    return (sha.stdout.strip() or None) if sha.returncode == 0 else None, bool(dirty.returncode == 0 and dirty.stdout.strip())
+    return ((sha.stdout.strip() or None) if sha.returncode == 0 else None,
+            bool(dirty.returncode == 0 and dirty.stdout.strip()) or bool(loose.returncode == 0 and loose.stdout.strip()))
+
+
+def _lean_dirty(wt: Path) -> bool:
+    """Whether lean/ (its build output aside) has changes no commit holds: changed tracked files or untracked ones."""
+    try:
+        r = subprocess.run(["git", "status", "--porcelain", "--", "lean", ":(exclude)lean/.lake"], cwd=str(wt),
+                           capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return r.returncode == 0 and bool(r.stdout.strip())
 
 
 def check(home: Path, wt: Path, pinned: dict[str, bytes], only: list[str] | None = None, timeout: int = 3600,
@@ -270,6 +352,7 @@ def check(home: Path, wt: Path, pinned: dict[str, bytes], only: list[str] | None
     lean = Path(wt) / "lean"
     res: dict = {"ok": False, "entries": [], "problems": [], "log": "", "resource": False, "log_file": None}
     res["commit"], res["dirty"] = _head(Path(wt)) if (Path(wt) / ".git").exists() else (None, False)
+    res["lean_dirty"] = _lean_dirty(Path(wt)) if (Path(wt) / ".git").exists() else False
     if not (lean / "lakefile.toml").exists() and not (lean / "lakefile.lean").exists():
         res["problems"].append("no lean/ Lake project in this worktree")
         return res
@@ -277,6 +360,10 @@ def check(home: Path, wt: Path, pinned: dict[str, bytes], only: list[str] | None
         have = (lean / name).read_bytes() if (lean / name).exists() else b""
         if _norm(have) != _norm(want):
             res["problems"].append(f"lean/{name} differs from the lab's pinned one: the toolchain and Mathlib may not change in a formalization")
+    for name in ("lakefile.lean", "lakefile.toml"):
+        if (lean / name).exists() and (m := LAKEFILE_FORBIDDEN.search(strip_comments((lean / name).read_text(encoding="utf-8", errors="replace"))
+                                                                         if name.endswith(".lean") else (lean / name).read_text(encoding="utf-8", errors="replace"))):
+            res["problems"].append(f"lean/{name} sets an option that weakens checking ({m.group(0)})")
     why = link_packages(home, wt)
     if why:
         res["problems"].append(why)
@@ -325,6 +412,9 @@ def check(home: Path, wt: Path, pinned: dict[str, bytes], only: list[str] | None
             log.write("\n--- axioms ---\n" + out)
             if code != 0 and RESOURCE_RE.search(out):
                 res["resource"] = True
+                for e in res["entries"]:  # (it said nothing about the proofs, but it didn't finish: not passed)
+                    if e["module"] in mods:
+                        e["problems"].append(f"the axiom check stopped for want of memory or time (exit {code}); see the log")
             elif code != 0:  # Lean reported an error: the axioms it did print don't make the check pass
                 for e in res["entries"]:
                     if e["module"] in mods:
@@ -363,7 +453,7 @@ def summary(res: dict) -> str:
     lines = [head]
     if res.get("commit"):
         lines.append(f"- Checked commit {res['commit'][:12]}"
-                     + (" with UNCOMMITTED changes in tracked files: the verdict covers the working tree, not the commit" if res.get("dirty") else "") + ".")
+                     + (" with UNCOMMITTED changes (changed or untracked files): the verdict covers the working tree, not the commit" if res.get("dirty") else "") + ".")
     lines += [f"- {p}" for p in res["problems"]]
     passed: dict[str, list] = {}
     failed: dict[str, list] = {}

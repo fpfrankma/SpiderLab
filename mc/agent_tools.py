@@ -67,7 +67,7 @@ SPECS += [
          "focus": {"type": "string", "description": "What to check, e.g. a claim or a family of results"},
          "difficulty": {"type": "string", "description": "your estimate before it starts: routine, standard or hard (optional)"},
          "model": {"type": "string", "description": "A specific model for the checker, if the check needs one (e.g. "
-                                                    "claude-fable-5-1); omit it for the configured checker. A statement audit "
+                                                    "claude-fable-5-2); omit it for the configured checker. A statement audit "
                                                     "must stay on the other family from the formalizer"},
          "load": {"type": "string", "description": "tokens (default), cpu or both"},
          "why": {"type": "string", "description": "The milestone or open obligation of the direction this step advances"},

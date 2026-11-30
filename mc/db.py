@@ -73,10 +73,10 @@ RESEARCH_TABLES = ("assignments", "protocols", "analyses", "contexts", "claim_sn
 
 SESSION_FIELDS = ["id", "provider", "model", "project", "title", "status", "ref", "cwd", "repo", "branch", "mode",
                   "created", "updated", "parent", "relation", "verdict", "target", "archived", "usage", "last", "watch",
-                  "wake", "bg"]
+                  "wake", "bg", "check_kind"]
 JSON_FIELDS = ("usage", "watch", "wake", "bg")
 # Columns added after the first release, created on older databases at startup.
-ADDED = {"watch": "text", "wake": "text", "bg": "text"}
+ADDED = {"watch": "text", "wake": "text", "bg": "text", "check_kind": "text"}  # check_kind: a check session's kind (2026-11-29)
 
 
 class DB:

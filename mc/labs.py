@@ -621,17 +621,36 @@ def formal_gate(pub: dict, questions: list[dict]) -> list[str]:
         if axis.get("formal") == "part":
             out.append(f"{ref} is formalized in Lean only in parts: publishing it needs the record's `formal_exception` "
                        "to name exactly what isn't formalized")
+        elif axis.get("formal") == "kernel":
+            out.append(f"{ref} is kernel-checked in Lean, but no statement audit is recorded as confirmed: the Lean "
+                       "statement may not say what the claim says (or the record's `formal_exception` says why)")
         elif axis.get("formal") != "full":
             out.append(f"{ref} isn't formalized in Lean yet: this lab formalizes before publishing (or the record's "
                        "`formal_exception` says why it can't be)")
     return out
 
 
+# A Verification line recording a check that passed: it says confirmed, and nothing that means it didn't pass.
+NOT_PASSED = re.compile(r"\b(problems?\s+found|refuted|inconclusive|fail(?:ed|s|ure)?|not\s+(?:yet\s+)?confirmed|unconfirmed|"
+                        r"not\s+(?:yet\s+)?(?:passed|checked))\b", re.I)
+
+
+def passed_line(line: str) -> bool:
+    return bool(re.search(r"\bconfirmed\b", line, re.I)) and not NOT_PASSED.search(line)
+
+
+def _not_yet(c: str, axes: dict) -> str:
+    return c + (" (kernel-checked; statement audit to come)" if (axes.get(c) or {}).get("formal") == "kernel" else "")
+
+
 def claim_axes(q: dict, formal_claims: list[dict]) -> dict:
     """How each of a question's claims has been verified, on three separate axes, from its completed Verification lines
     and the repository's formal-claims.json: `informal` (a blind derivation or adversarial audit), `computational` (an
-    evidence reproduction), `formal` ("full" or "part" once a completed formalization check names it, "registered" when
-    a theorem is listed but no check is recorded yet, else None)."""
+    evidence reproduction), `formal`: for a claim with a theorem listed in formal-claims.json, "full" or "part" (its
+    entries' scope; an entry without one is a part) once a formalization is recorded as confirmed and a statement audit
+    as confirmed (FORMAL.md: both, or it proves little), "kernel" when only the formalization is, "registered" when
+    neither is, else None. A formalization or statement audit recorded with problems found, inconclusive or failed
+    never counts (until 2026-11-29 any completed line did, so a failed kernel check read as "✓ Lean")."""
     sec = q.get("sections") or {}
     qid = str(q.get("id"))
     claims = list(dict.fromkeys(CLAIM_ID.findall(sec.get("Claims", "")))) or (["C1"] if q.get("standing") else [])
@@ -640,11 +659,12 @@ def claim_axes(q: dict, formal_claims: list[dict]) -> dict:
     for c in claims:
         done = [x for x in lines if completed_line(x, c) or (len(claims) == 1 and completed_line(x))]
         reg = [e for e in formal_claims if str(e.get("claim", "")).strip() == f"{qid}:{c}"]
-        checked = any(re.search(r"formali[sz]", x, re.I) for x in done)
-        scope = "full" if any(str(e.get("scope", "full")).lower() == "full" for e in reg) else "part" if reg else None
+        kernel = any(re.search(r"formali[sz]", x, re.I) and passed_line(x) for x in done)
+        stated = any(re.search(r"statement audit", x, re.I) and passed_line(x) for x in done)
+        scope = "full" if any(str(e.get("scope") or "").strip().lower() == "full" for e in reg) else "part" if reg else None
         out[c] = {"informal": any(re.search(r"derivation|audit", x, re.I) and not re.search(r"statement audit", x, re.I) for x in done),
                   "computational": any(re.search(r"reproduc", x, re.I) for x in done),
-                  "formal": (scope if checked else "registered") if reg else None}
+                  "formal": ((scope if stated else "kernel") if kernel else "registered") if reg else None}
     return out
 
 
@@ -663,6 +683,18 @@ def _claim(questions: list, ref) -> dict | None:
     done = any(completed_line(x, cid) for x in sec.get("Verification", "").splitlines())
     return {"ref": str(ref), "question": qid, "claim": cid, "text": text, "standing": st, "verified_by": by.group(1).strip() if by else "",
             "verified": done}
+
+
+def file_clashes(files: list) -> str | None:
+    """Files a publication can't carry side by side: its folder keeps only each file's name, so two of one name would
+    overwrite each other, and a README.md would be overwritten by the generated one."""
+    names: dict[str, list[str]] = {}
+    for f in files or []:
+        names.setdefault(Path(str(f).replace("\\", "/")).name.lower(), []).append(str(f))
+    clash = [" and ".join(v) for v in names.values() if len(v) > 1]
+    clash += [f"{v[0]} (the folder's README.md is generated)" for k, v in names.items() if k == "readme.md" and len(v) == 1]
+    return ("files that would overwrite each other in the published folder, which keeps only their names: " + "; ".join(clash)
+            + " (rename one in the record's files)") if clash else None
 
 
 def publication_gate(pub: dict, found: set) -> list[str]:
@@ -689,6 +721,8 @@ def publication_gate(pub: dict, found: set) -> list[str]:
     if not re.match(r"\d{4}-\d{2}-\d{2}", str(pub.get("novelty_checked") or "")):
         out.append("no dated novelty check")
     missing = [str(f) for f in (pub.get("files") or []) if str(f) not in found]
+    if clash := file_clashes(pub.get("files") or []):
+        out.append(clash)
     if missing:
         out.append(f"{len(missing)} of its files aren't on the lab's branches yet: {', '.join(missing)}" if len(missing) > 1
                    else f"its file {missing[0]} isn't on the lab's branches yet")
@@ -710,6 +744,33 @@ LEAKS = [(re.compile(p, f), what) for p, f, what in [
 ]]
 RISKY_FILES = re.compile(r"(^|/)(\.env[\w.]*|id_[rd]sa\w*|[\w.-]+\.(pem|key|p12|pfx|sqlite3?|db|kdbx))$", re.I)
 MAX_FILE = 10 * 2**20
+ARCHIVE_FILES = re.compile(r"\.(zip|7z|rar|tar|tgz|gz|bz2|xz|zst|lz4)$", re.I)
+
+
+def readable_text(data: bytes) -> str | None:
+    """A file's text for the leak scan: UTF-8 (a BOM aside), UTF-16 with its BOM, or gzip-compressed text (until
+    2026-11-29 only plain UTF-8 was read, so an email inside a .gz or a UTF-16 file went out unscanned). None when it
+    isn't text."""
+    import codecs
+    import gzip
+    import io
+    if data[:2] == b"\x1f\x8b":
+        try:
+            with gzip.GzipFile(fileobj=io.BytesIO(data)) as g:
+                data = g.read(MAX_FILE + 1)
+        except (OSError, EOFError):
+            return None
+        if len(data) > MAX_FILE:
+            return None
+    if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        try:
+            return data.decode("utf-16")
+        except UnicodeDecodeError:
+            return None
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return None
 
 
 def leak_scan(text: str, private: list) -> list[str]:
@@ -741,10 +802,12 @@ def publication_leaks(pub: dict, private: list, files: dict) -> list[str]:
         if data is not None and len(data) > MAX_FILE:
             out.append(f"{f}: {len(data) // 2**20} MB, over the 10 MB limit")
         elif data is not None:
-            try:
-                text = data.decode("utf-8")
-            except UnicodeDecodeError:
-                continue  # binary: type and size checked above
+            text = readable_text(data)
+            if text is None and (ARCHIVE_FILES.search(f) or data[:4] in (b"PK\x03\x04", b"7z\xbc\xaf") or data[:2] == b"\x1f\x8b"):
+                out.append(f"{f}: an archive or compressed file whose contents can't be scanned: publish the files themselves")
+                continue
+            if text is None:
+                continue  # binary (an image, a PDF): type and size checked above
             out += [f"{f}: {x}" for x in leak_scan(text, private)]
     return out
 
@@ -896,8 +959,10 @@ def publication_road(pid: str, d: dict, sessions: list[dict], stranded: set) -> 
         if allc:
             steps.append({"ok": all(axes[c]["formal"] == "full" for c in allc if c in fz) and len(fz) == len(allc), "optional": not (d.get("spec") or {}).get("require_formal"),
                           "text": ("formalized in Lean: " + ", ".join(c + (" (part)" if axes[c]["formal"] == "part" else "") for c in fz)
-                                   + (f"; not yet: {', '.join(c for c in allc if c not in fz)}" if len(fz) < len(allc) else ""))
-                          if fz else "not formalized in Lean yet (kernel check and statement audit)"})
+                                   + (f"; not yet: {', '.join(_not_yet(c, axes) for c in allc if c not in fz)}" if len(fz) < len(allc) else ""))
+                          if fz else "not formalized in Lean yet (kernel check and statement audit)"
+                          + (f": kernel-checked, statement audit to come: {', '.join(c for c in allc if (axes.get(c) or {}).get('formal') == 'kernel')}"
+                             if any((axes.get(c) or {}).get("formal") == "kernel" for c in allc) else "")})
         recs = [p for p in pubs if any(str(c).split(":")[0].strip() == qid for c in p.get("claims") or [])
                 and str(p.get("status", "draft")).lower() in ("draft", "ready", "published")]
         eligible = [c for c, _ in ok_c]

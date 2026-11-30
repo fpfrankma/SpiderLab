@@ -250,7 +250,16 @@ function pushHtml() {
     ${box("discovery", "Discoveries", "a claim reaching reviewed or higher")}
     ${box("issue", "Issues", "a session crash, a plan's limit, low disk, the farm down")}</div>
     <label class="field small">Quiet hours (only issues come through) <input data-pushquiet value="${esc(s.quiet ?? "23:00-07:00")}" size="11" ${PUSH.on ? "" : "disabled"}></label>
-    <p class="t3 small">Short and generic: a push names the lab and what happened, never research content; tapping it opens the page. ${n} device${n === 1 ? "" : "s"} subscribed.</p>`;
+    <p class="t3 small">Short and generic: a push names the lab and what happened, never research content; tapping it opens the page. ${n} device${n === 1 ? "" : "s"} subscribed.</p>
+    ${pushResults(st.results || [])}`;
+}
+// What the push services answered for the last pushes: whether a missing notification left Spider Lab at all.
+function pushResults(rs) {
+  if (!rs.length) return "";
+  const said = (c) => c >= 200 && c < 300 ? "accepted" : c === 404 || c === 410 ? "subscription gone (removed)" : c === 403 ? "signature refused" : c ? `refused (${c})` : "no connection";
+  return `<details class="small"><summary class="t2">Recent pushes</summary><ul class="t3">${rs.slice().reverse().map((r) =>
+    `<li>${esc(new Date(r.ts * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }))} · ${esc(r.what || "")} · ${esc(r.host.replace(/^web\.push\./, ""))} …${esc(r.device || "")}: <b>${esc(said(r.code))}</b>${r.error ? ` <span class="t3">(${esc(r.error)})</span>` : ""}</li>`).join("")}</ul>
+    <p class="t3">"Accepted" means it reached the push service; if one doesn't show on the phone, check the app's notifications in iOS Settings and any Focus mode.</p></details>`;
 }
 ACT.push = async (t) => {
   const a = t.dataset.push;
@@ -309,11 +318,23 @@ function loadLimits() {
 }
 const LIM_UNIT = { pct: "%", pts: "points", gb: "GB", hours: "hours", minutes: "min" };
 function limInput(r) {
-  const v = r.key in LIM.edit ? LIM.edit[r.key] : r.value ?? "", err = LIM.errors[r.key];
+  const pick = ["provider", "model"].includes(r.kind);  // a choice not set shows as its "default (…)" option
+  const v = r.key in LIM.edit ? LIM.edit[r.key] : pick && !r.set ? "" : r.value ?? "", err = LIM.errors[r.key];
   const ctl = r.kind === "provider" ? `<select data-lim="${r.key}" class="sel-sm"><option value="">default (${esc(r.default || "auto")})</option>${["claude", "codex"].map((x) => `<option value="${x}" ${v === x ? "selected" : ""}>${PROV_NAME[x]}</option>`).join("")}</select>`
-    : r.kind === "model" ? `<input data-lim="${r.key}" value="${esc(v ?? "")}" placeholder="${esc(r.default || "default")}" class="lim-model">`
+    : r.kind === "model" ? limModel(r, v)
     : `<input data-lim="${r.key}" type="number" value="${esc(v)}" min="${r.lo}" max="${r.hi}" step="${["hours", "gb"].includes(r.kind) ? "0.5" : "1"}" class="lim-num" aria-label="${esc(r.label)}">`;
   return `<span class="lim-ctl ${err ? "bad" : ""}">${ctl}${LIM_UNIT[r.kind] ? `<span class="t3 small">${LIM_UNIT[r.kind]}</span>` : ""}${r.set ? "" : '<span class="t3 small lim-def">default</span>'}</span>${err ? `<span class="ob-err">${esc(err)}</span>` : ""}`;
+}
+// A model setting picks from its provider's models (the provider setting beside it, as edited): a typed name could be
+// one the provider doesn't offer. A value already set but not on the list stays selectable.
+function modelOptions(models, v, def) {
+  const list = !v || (models || []).includes(v) ? models || [] : [v, ...(models || [])];
+  return `<option value="">${esc(def)}</option>${list.map((x) => `<option value="${esc(x)}" ${v === x ? "selected" : ""}>${esc(x)}</option>`).join("")}`;
+}
+function limModel(r, v) {
+  const pk = r.key.replace(/\.model$/, ".provider"), pr = (LIM.d.limits || []).find((x) => x.key === pk);
+  const prov = (pk in LIM.edit ? LIM.edit[pk] : pr && pr.set && pr.value) || (pr && pr.default) || "claude";
+  return `<select data-lim="${r.key}" class="sel-sm" aria-label="${esc(r.label)}">${modelOptions((LIM.d.models || {})[prov], v, `default (${r.default || "the provider's"})`)}</select>`;
 }
 function limitsHtml() {
   const d = LIM.d;
@@ -324,12 +345,12 @@ function limitsHtml() {
       <div class="lim-row"><span class="lim-l">Hard stop <span class="t3 small">no step starts at or above</span></span>${limInput(R["pace.hard_stop." + p])}</div>
       <div class="lim-row"><span class="lim-l">Tolerance for running ahead <span class="t3 small">of the even weekly line</span></span>${limInput(R["pace.ahead_allowed." + p])}</div></div>`; };
   const adv = d.limits.filter((r) => r.group === "advanced");
-  const own = Object.entries(d.labs || {}).filter(([, v]) => v.max_concurrent || v.max_per_day);
+  const own = Object.entries(d.labs || {}).filter(([, v]) => v.max_concurrent || v.max_per_day != null);
   const n = Object.keys(LIM.edit).length;
   return `<section class="sec" id="sec-limits"><h2 class="sec-h">Limits<span class="t3 sec-date">platform-wide, applied at once; a lab may set its own steps at once and launches a day</span></h2>
     <div class="panel lim">${d.providers ? `<p class="small ${d.providers.on.length === 2 ? "t2" : "note warn"}">${esc(d.providers.text)}</p>` : ""}<div class="grid2">${plan("claude")}${plan("codex")}</div>
       <div class="lim-row"><span class="lim-l">Steps running at once, per lab <span class="t3 small">${esc(R["autopilot.max_concurrent"].help)}</span></span>${limInput(R["autopilot.max_concurrent"])}</div>
-      ${own.length ? `<p class="t3 small">Labs with their own caps: ${own.map(([pid, v]) => `${esc(projName(pid))} (${[v.max_concurrent ? v.max_concurrent + " at once" : "", v.max_per_day ? v.max_per_day + " a day" : ""].filter(Boolean).join(", ")})`).join(" · ")}.</p>` : ""}
+      ${own.length ? `<p class="t3 small">Labs with their own caps: ${own.map(([pid, v]) => `${esc(projName(pid))} (${[v.max_concurrent ? v.max_concurrent + " at once" : "", v.max_per_day != null ? (v.max_per_day ? v.max_per_day + " a day" : "no daily cap") : ""].filter(Boolean).join(", ")})`).join(" · ")}.</p>` : ""}
       <details class="fold-in" data-k="limits-adv"><summary>${icon("chev", 14)}More limits <span class="t3">${adv.length}</span></summary>
         ${adv.map((r) => `<div class="lim-row"><span class="lim-l">${esc(r.label)}${r.help ? ` <span class="t3 small">${esc(r.help)}</span>` : ""}</span>${limInput(r)}</div>`).join("")}</details>
       ${LIM.errors._ ? `<p class="ob-err">${esc(LIM.errors._)}</p>` : ""}

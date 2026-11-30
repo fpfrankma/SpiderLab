@@ -367,13 +367,20 @@ document.addEventListener("toggle", (ev) => {  // which folds the director keeps
 
 // ---- directions: the mathematics -------------------------------------------------------------------
 // How a claim has been checked, on three axes that never stand in for each other: a proof checked by an independent
-// reader, its computations re-run, and Lean (kernel-checked, whole or part; "listed" until a check is recorded).
+// reader, its computations re-run, and Lean (kernel-checked and statement-audited, whole or part; "kernel only" before
+// the statement audit is confirmed; "listed" until a check is recorded).
+const LEAN_AXIS = {
+  full: ["on", "✓ Lean", "kernel-checked in Lean 4 + Mathlib and statement-audited (formal-claims.json)"],
+  part: ["part", "◐ Lean, parts", "some named parts are kernel-checked in Lean and statement-audited; the claim as a whole is not"],
+  kernel: ["part", "◐ Lean, kernel only", "kernel-checked in Lean, but no statement audit is recorded as confirmed: the Lean statement may not say what the claim says"],
+  registered: ["", "Lean, listed", "a theorem is listed in formal-claims.json; no passing kernel check is recorded"],
+};
 function axesHtml(a) {
   if (!a) return "";
   const m = (on, label, title) => `<span class="ax ${on ? "on" : ""}" title="${esc(title)}">${on ? "✓ " : ""}${label}</span>`;
-  const f = a.formal;
+  const [cls, label, title] = LEAN_AXIS[a.formal] || ["", "Lean", "not formalized in Lean"];
   return `<span class="axes">${m(a.informal, "proof checked", "an independent derivation or adversarial audit completed")}${m(a.computational, "re-run", "its computations reproduced independently")}`
-    + `<span class="ax ${f === "full" ? "on" : f === "part" ? "part" : ""}" title="${f === "part" ? "some named parts are kernel-checked in Lean; the claim as a whole is not" : "kernel-checked in Lean 4 + Mathlib and statement-audited (formal-claims.json)"}">${f === "full" ? "✓ Lean" : f === "part" ? "◐ Lean, parts" : f === "registered" ? "Lean, listed" : "Lean"}</span></span>`;
+    + `<span class="ax ${cls}" title="${esc(title)}">${label}</span></span>`;
 }
 // The publication gate's messages, with the per-claim Lean line said once for all the claims it names.
 function gateLines(list) {
@@ -486,7 +493,7 @@ const LOAD_NAME = { tokens: "tokens", cpu: "CPU", both: "tokens + CPU" }, LOAD_N
 const loadBadge = (load) => `<span class="ld ld-${esc(load || "tokens")}">${LOAD_NAME[load || "tokens"]}</span>`;
 function capacity(a) {
   const out = [];
-  if (a.enabled) out.push(a.launches.cap >= 1000 ? [a.running >= a.max_concurrent ? "warn" : "", `${a.running} of ${a.max_concurrent} running at once`]
+  if (a.enabled) out.push(!a.launches.cap ? [a.running >= a.max_concurrent ? "warn" : "", `${a.running} of ${a.max_concurrent} running at once`]
     : [a.launches.frees ? "warn" : "", `${Math.max(0, a.launches.cap - a.launches.used)} of ${a.launches.cap} starts left today${a.launches.frees ? `, next frees ${hhmm(a.launches.frees)}` : ""} · ${a.running} of ${a.max_concurrent} at once`]);
   for (const [p, v] of Object.entries(a.providers || {})) out.push(v.state === "unknown"
     ? ["", `${PROV_NAME[p] || p}: ${v.cap ? `${Math.max(0, v.cap - v.today)} of ${v.cap} starts left today` : `${v.today} started today`}, weekly use not reported`]
@@ -862,7 +869,7 @@ function renderQuestion(d, q) {
   const other = Object.keys(s).filter((k) => !known.has(k));
   const sec = (k) => s[k] ? `<div class="md">${termify(md(s[k]), d.glossary, used)}</div>` : "";
   const fold = (key, title, html, dflt = false) => html ? `<details class="fold-in qfold" data-k="q-${key}" ${openPref("q-" + key, dflt)}><summary>${chev}${title}</summary><div class="qfold-b">${html}</div></details>` : "";
-  const fable = (k) => (d.checks || {})[k]?.model === "claude-fable-5-1" ? " · Fable" : "";
+  const fable = (k) => /fable/i.test((d.checks || {})[k]?.model || "") ? " · Fable" : "";
   const host = $("#v-labs");
   if (!$(".qpage", host) || $(".qpage", host).dataset.q !== q.id) { host.innerHTML = `<div class="page qpage" data-q="${esc(q.id)}" id="qpage"></div>`; host.scrollTop = 0; }
   patch($("#qpage"), `<div data-base="${esc(dirOf(q.file))}">
@@ -998,7 +1005,7 @@ function flightHtml() {
         for (const [r, c] of Object.entries(n)) if (c > 1) flags.push(`${c} ${r}s running at once on ${k}: check they aren't duplicating each other`);
       }
       if (running.length > (ap.max_concurrent || 2) + 1) flags.push(`${running.length} sessions running at once`);
-      if (ap.enabled && ap.today >= ap.max_per_day) flags.push(`the steward has used all ${ap.max_per_day} of today's launches`);
+      if (ap.enabled && ap.max_per_day && ap.today >= ap.max_per_day) flags.push(`the steward has used all ${ap.max_per_day} of today's launches`);
       for (const x of ap.idle || []) flags.push(`${x.question} is standing still: nothing running${x.hours ? ` for ${x.hours} h` : ""}, no next task recorded, no decision asked. The steward is asked to start or record its next step.`);
       for (const s of ss.filter(stalled)) flags.push(`${s.title} looks stalled`);
       const leftovers = ss.filter((s) => !qid(s) && s.status === "idle" && !busyS(s) && !["steward", "tutor"].includes(s.relation) && s.updated < day);
@@ -1016,7 +1023,7 @@ function flightHtml() {
           ${now.length ? `<div class="fl-chips">${now.map(chip).join("")}</div>` : ""}
           ${done.length ? `<details class="fold-in" data-key="fld-${esc(pid)}-${esc(k || "none")}"><summary>${chev}${done.length} finished: ${esc(tally(done))}</summary><div class="fl-chips">${done.map(chip).join("")}</div></details>` : ""}</div>`; };
       const rows = [...byQ.entries()].sort(([a], [b]) => (a ? 0 : 1) - (b ? 0 : 1)).map(([k, list]) => qrow(k, list)).join("");
-      return `<div class="fl-lab panel" data-key="fl-lab-${esc(pid)}"><div class="fl-head">${labTag(pid)}<b>${esc(projName(pid))}</b><span class="t3 small">${running.length} running${ap.enabled ? ` · the steward launched ${ap.today} of ${ap.max_per_day} today` : ""}</span></div>
+      return `<div class="fl-lab panel" data-key="fl-lab-${esc(pid)}"><div class="fl-head">${labTag(pid)}<b>${esc(projName(pid))}</b><span class="t3 small">${running.length} running${ap.enabled ? ` · the steward launched ${ap.today}${ap.max_per_day ? ` of ${ap.max_per_day}` : ""} today` : ""}</span></div>
         ${flags.length ? `<ul class="fl-flags">${flags.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>` : '<div class="small ok-t">Nothing doubled up or stuck.</div>'}
         ${rows || '<div class="empty">Nothing in the last 24 hours.</div>'}</div>`;
     }).join("")}</section>`;

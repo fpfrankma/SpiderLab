@@ -526,8 +526,20 @@ async function copy(text) {
 }
 
 // ---- boot and the live stream ---------------------------------------------------------------------
+// A one-time login link from a notification (#login=<code>): log in with it, then carry on as usual.
+async function linkLogin(url) {
+  const code = new URLSearchParams(String(url || "").split("#")[1] || "").get("login");
+  if (!code) return false;
+  history.replaceState(null, "", location.pathname);
+  const r = await fetch("/api/login", { method: "POST", credentials: "same-origin",
+    headers: { "Content-Type": "application/json", "X-MC": "1" }, body: JSON.stringify({ link: code }) }).catch(() => null);
+  const j = r ? await r.json().catch(() => ({})) : {};
+  toast(r && r.ok ? "Logged in" : (j.error || "That login link didn't work: send a new one"), !(r && r.ok));
+  return true;
+}
 async function boot() {
   try {
+    if (/[#&]login=/.test(location.hash)) await linkLogin(location.hash);
     if (!boot.done && !(await fetch("/api/login", { credentials: "same-origin" }).then((r) => r.json()).catch(() => ({}))).authed) return showLogin();
     const st = await api("/api/state" + (ls.get("sl-archived") === "1" ? "?archived=1" : ""));
     applyState(st);
@@ -603,9 +615,28 @@ $("#login-form").addEventListener("submit", async (e) => {
   // token alone gives ordinary access, and the director's actions then ask for the code
   const v = $("#token").value.trim();
   try {
-    const r = await busy(b, api("/api/login", { token: v, code: v }));
+    // not api(): it reads every 401 as "login required", and here a 401 means the code was refused (2026-11-29)
+    const r = await busy(b, fetch("/api/login", { method: "POST", credentials: "same-origin",
+      headers: { "Content-Type": "application/json", "X-MC": "1" }, body: JSON.stringify({ token: v, code: v }) })
+      .then(async (x) => {
+        const j = await x.json().catch(() => ({}));
+        if (x.status === 401) throw new Error("That code isn't right. On the PC, python -m mc login-code prints the current one");
+        if (!x.ok) throw new Error(j.error || x.statusText);
+        return j;
+      }));
     if (r && r.director === false) toast("Logged in without your login code: actions that need you will ask for it");
     boot();
+  } catch (err) { toast(err.message, true); }
+});
+$("#login-link")?.addEventListener("click", async (e) => {
+  try {
+    const r = await busy(e.currentTarget, fetch("/api/login/link", { method: "POST", credentials: "same-origin",
+      headers: { "Content-Type": "application/json", "X-MC": "1" }, body: "{}" }).then(async (x) => {
+      const j = await x.json().catch(() => ({}));
+      if (!x.ok) throw new Error(j.error || x.statusText);
+      return j;
+    }));
+    toast(`Sent to ${r.devices} device${r.devices === 1 ? "" : "s"}: tap the notification to log in`);
   } catch (err) { toast(err.message, true); }
 });
 function showLogin() { $("#login").hidden = false; $("#app").hidden = true; setTimeout(() => $("#token")?.focus(), 50); }
@@ -615,6 +646,7 @@ function deepLink(url) {
   return { s: p.get("s"), lab: p.get("lab"), view: p.get("view") };
 }
 function followLink(url) {
+  if (/[#&]login=/.test(String(url))) return linkLogin(url).then(() => boot());
   const d = deepLink(url);
   if (d.s && S.sessions.has(d.s)) return S.sessions.get(d.s).relation === "advisor" ? SL.openAdvisor(d.s) : SL.openSession(d.s);
   if (d.lab) return go("labs", { lab: d.lab });

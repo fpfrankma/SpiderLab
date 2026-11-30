@@ -24,7 +24,10 @@ DEFAULTS = {"decision": True, "discovery": True, "issue": True, "quiet": "23:00-
 NOTABLE = STANDING.index("reviewed")  # a claim reaching reviewed or beyond is a discovery
 RANKED = STANDING[:STANDING.index("external") + 1]  # refuted and superseded aren't a step up
 WATCH_EVERY = 110  # seconds between looks at the registries and the machine
-SUBJECT = "mailto:notifications@spiderlab.invalid"  # VAPID's contact claim: generic, never the director's address
+# VAPID's contact claim: generic, never the director's address. Not a ".invalid" domain: Apple refuses those as BadJwtToken,
+# so until 2026-11-29 no push ever reached an iPhone (checked against Apple with a throwaway key: .invalid refused, this
+# accepted).
+SUBJECT = "mailto:notifications@example.com"
 
 
 def in_quiet(spec: str, when: float) -> bool:
@@ -89,7 +92,29 @@ class Notifier:
     def status(self) -> dict:
         return {"key": self.vapid.public_key, "settings": self.settings(),
                 "devices": [{"endpoint": s["endpoint"], "ua": s.get("ua", ""), "added": s.get("added")} for s in self.subscriptions()],
-                "pending": len(self.db.get_state("notify_pending", []) or []), "last": self.db.get_state("notify_last", 0)}
+                "pending": len(self.db.get_state("notify_pending", []) or []), "last": self.db.get_state("notify_last", 0),
+                "results": (self.db.get_state("notify_results", []) or [])[-12:]}
+
+    def deliver(self, msg: dict) -> dict:
+        """Send one push to every subscribed device now. Each push gets its own tag, so it alerts instead of silently
+        replacing an earlier one of its kind still in Notification Center (2026-11-29: pushes felt like they never came).
+        Records what each push service answered (the Notifications panel shows it; until 2026-11-29 nothing kept it), and
+        forgets a subscription the service calls gone (404/410). Returns {device: status}, a device being its push host and
+        the end of its endpoint (two iPhones share web.push.apple.com: keyed by host alone, they counted as one)."""
+        msg = {**msg, "tag": f"{msg.get('tag') or 'spiderlab'}-{int(time.time() * 1000)}"}
+        out, keep, log = {}, [], self.db.get_state("notify_results", []) or []
+        for sub in self.subscriptions():
+            code = self.sender(sub, msg, self.vapid, urgency="high")
+            host = sub["endpoint"].split("/")[2]
+            out[f"{host} …{sub['endpoint'][-6:]}"] = code
+            log.append({"ts": time.time(), "host": host, "device": sub["endpoint"][-6:], "added": sub.get("added"),
+                        "what": str(msg.get("title") or "")[:40], "code": code,
+                        **({"error": push.LAST_ERROR.pop(host, "")} if not 200 <= code < 300 else {})})
+            if code not in (404, 410):
+                keep.append(sub)
+        self.db.set_state("push_subs", keep)
+        self.db.set_state("notify_results", log[-50:])
+        return out
 
     # ---- events --------------------------------------------------------------------------------
     def add(self, kind: str, text: str, url: str = "/", key: str | None = None) -> bool:
@@ -200,17 +225,10 @@ class Notifier:
         if since < 60 * int(s.get("gap_minutes") or 5) and not (any(p["kind"] == "issue" for p in ready) and since >= 60):
             return 0
         msg = self.compose(ready)
-        reached, keep = 0, []
-        for sub in subs:
-            # always "high": Apple holds "normal" Web Pushes for a moment the phone is awake anyway (in practice, while the
-            # app is open), so decisions and discoveries only arrived on opening it (2026-11-28). Pushes are already
-            # merged and spaced (gap_minutes) and held in quiet hours, so this doesn't make them more frequent.
-            code = self.sender(sub, msg, self.vapid, urgency="high")
-            if code in (404, 410):
-                continue  # the phone unsubscribed or reinstalled: forget it
-            keep.append(sub)
-            reached += 1 if 200 <= code < 300 else 0
-        self.db.set_state("push_subs", keep)
+        # always "high" (deliver): Apple holds "normal" Web Pushes for a moment the phone is awake anyway (in practice,
+        # while the app is open), so decisions and discoveries only arrived on opening it (2026-11-28). Pushes are already
+        # merged and spaced (gap_minutes) and held in quiet hours, so this doesn't make them more frequent.
+        reached = sum(1 for c in self.deliver(msg).values() if 200 <= c < 300)
         keys = {k: t for k, t in (self.db.get_state("notify_keys", {}) or {}).items() if now - t < 86400}
         keys.update({p["key"]: now for p in ready if p.get("key")})
         self.db.set_state("notify_keys", keys)
@@ -222,10 +240,16 @@ class Notifier:
         self.watch(labs, manager)
         return self.flush()
 
+    def login_link(self, url: str) -> dict:
+        """A one-time login link to every registered device, now (web.login_link): it works once, within 10 minutes."""
+        return self.deliver({"title": "Spider Lab login", "url": url, "tag": "login",
+                             "body": "Tap to log in on this device (works once, for 10 minutes). If you didn't ask for it, ignore it."})
+
     def test(self) -> dict:
         """A push to every subscribed device now, outside the gap and quiet hours: the director's check that it works."""
-        msg = {"title": "Spider Lab", "body": "Notifications work on this device.", "url": "/", "tag": "test"}
-        out = {s["endpoint"].split("/")[2]: self.sender(s, msg, self.vapid, urgency="high") for s in self.subscriptions()}
+        if not self.subscriptions():
+            raise ValueError("no device is subscribed yet: turn notifications on from the phone first")
+        out = self.deliver({"title": "Spider Lab", "body": "Notifications work on this device.", "url": "/", "tag": "test"})
         if not out:
             raise ValueError("no device is subscribed yet: turn notifications on from the phone first")
         return {"sent": out}

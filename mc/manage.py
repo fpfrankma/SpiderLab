@@ -83,10 +83,10 @@ LIMITS = [
      "Points the plan may run ahead of its even weekly line before its token steps wait.", "simple"),
     ("autopilot.max_concurrent", "Steps running at once, per lab", "int", 1, 10, 2,
      "Queued steps Spider Lab keeps running at once in each lab (a lab may set its own).", "simple"),
-    ("autopilot.max_per_day", "Launches a day, per lab", "int", 1, 10000, 4,
-     "Steps Spider Lab starts by itself in a lab each day (1,000 or more is no cap). Your Start now doesn't count.", "advanced"),
+    ("autopilot.max_per_day", "Launches a day, per lab", "int", 0, 10000, 4,
+     "Steps Spider Lab starts by itself in a lab each day (0: no cap). Your Start now doesn't count.", "advanced"),
     ("autopilot.direction_budget", "Steps a week, per direction", "int", 0, 500, 15,
-     "Started steps per direction per week before its next milestone review (0: no budget).", "advanced"),
+     "Started steps per direction per week before its next milestone review (0: no cap).", "advanced"),
     ("autopilot.every_hours", "Steward check-in interval", "hours", 0.5, 48, 4,
      "How often a steward with idle directions is asked to queue next steps.", "advanced"),
     ("autopilot.fable_per_day", "Fable runs a day", "int", 0, 20, 1, "Steps on Fable a day, across labs (0: no cap).", "advanced"),
@@ -104,7 +104,7 @@ LIMITS = [
     ("advisor.model", "Advisor's model", "model", None, None, "opus", "The model the advisor runs on (one of its provider's).", "advanced"),
 ] + [(f"lab_checks.{m}.{f}", f"{MODE_NAMES[m]}: {'checker' if f == 'provider' else 'model'}", "provider" if f == "provider" else "model",
       None, None, d, "The default checker for this mode; a lab may name its own.", "advanced")
-     for m, defaults in (("audit", ("claude", "claude-fable-5-1")), ("derivation", ("claude", "claude-fable-5-1")),
+     for m, defaults in (("audit", ("claude", "claude-fable-5-2")), ("derivation", ("claude", "claude-fable-5-2")),
                          ("reproduction", ("claude", None)), ("formalization", ("codex", None)))
      for f, d in zip(("provider", "model"), defaults)]
 LIMIT = {x[0]: x for x in LIMITS}
@@ -164,7 +164,7 @@ def limits_view(manager) -> dict:
         allowed = pp.get("allowed") if pp.get("allowed") is not None else float((conf.get(p) if isinstance(conf, dict) else conf) or PACE_SLACK)
         use[p] = {"state": pp.get("state"), "used": pp.get("used"), "target": pp.get("target"), "ahead": pp.get("ahead"),
                   "allowed": allowed, "peak": plan_peak(manager, p), "hard_stop": manager.hard_stop(p)}
-    return {"limits": rows, "use": use, "providers": providers_view(manager), "labs": {pid: {k: v for k, v in (p.get("lab") or {}).items() if k in ("max_concurrent", "max_per_day")}
+    return {"limits": rows, "use": use, "providers": providers_view(manager), "models": {p: manager.models(p) for p in PROVIDERS}, "labs": {pid: {k: v for k, v in (p.get("lab") or {}).items() if k in ("max_concurrent", "max_per_day")}
                                                  for pid, p in cfg.projects.items() if isinstance(p.get("lab"), dict)}}
 
 
@@ -267,7 +267,7 @@ def lab_view(manager, pid: str) -> dict:
                          "use": plat["use"], "gates": {"disk_gb": manager.gate_value("disk_gb"), "free_cores": manager.gate_value("free_cores")}},
             "publish": bool((cfg.get("publish") or {}).get("repo") or (cfg.get("publish") or {}).get("url")),
             "platform_publish": (cfg.get("publish") or {}).get("repo") or ("a configured repository" if (cfg.get("publish") or {}).get("url") else None),
-            "providers": providers_view(manager)}
+            "providers": providers_view(manager), "models": plat["models"]}
 
 
 def set_lab(manager, pid: str, changes: dict) -> dict:
@@ -290,7 +290,7 @@ def set_lab(manager, pid: str, changes: dict) -> dict:
                     raise ValueError("Discipline: at most 60 characters")
                 ops.append((f"projects.{pid}.lab.discipline", v or None))
             elif key in ("max_concurrent", "max_per_day"):
-                lo, hi = (1, 10) if key == "max_concurrent" else (1, 10000)
+                lo, hi = (1, 10) if key == "max_concurrent" else (0, 10000)  # launches a day: 0 is no cap
                 ops.append((f"projects.{pid}.lab.{key}", _check_value("Steps at once" if key == "max_concurrent" else "Launches a day", "int", lo, hi, value)))
             elif key == "methods":
                 ms = _methods(value)
@@ -532,7 +532,7 @@ def plan(manager, data: dict, probe: bool = True) -> dict:
     evidence = str(meth.get("evidence") or "").strip()[:2000]
     criteria = str(meth.get("publication") or "").strip()[:2000]
     caps = {}
-    for key, label, lo, hi in (("max_concurrent", "Steps at once", 1, 10), ("max_per_day", "Launches a day", 1, 10000)):
+    for key, label, lo, hi in (("max_concurrent", "Steps at once", 1, 10), ("max_per_day", "Launches a day", 0, 10000)):
         try:
             caps[key] = _check_value(label, "int", lo, hi, res.get(key))
         except ValueError as e:
@@ -604,7 +604,7 @@ def onboard(ctx, data: dict) -> dict:
         step = "saving the lab's settings"
         lab = {"branch": r["branch"], "discipline": pl["discipline"], "paused": True, "onboarded": time.strftime("%Y-%m-%d"),
                "methods": pl["methods"], **({"require_formal": True} if pl["require_formal"] else {}),
-               **{k: pl[k] for k in ("max_concurrent", "max_per_day") if pl.get(k)}}
+               **{k: pl[k] for k in ("max_concurrent", "max_per_day") if pl.get(k) is not None}}
 
         def apply(raw):
             if pid in raw.get("projects", {}):

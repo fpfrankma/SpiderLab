@@ -79,7 +79,7 @@ def decrypt(body: bytes, ua_private, auth_secret: bytes) -> bytes:
 class Vapid:
     """Spider Lab's own signing key for push (VAPID), kept at <home>/push/vapid.pem and made on first use."""
 
-    def __init__(self, home: Path, subject: str = "mailto:notifications@spiderlab.invalid"):
+    def __init__(self, home: Path, subject: str = "mailto:notifications@example.com"):
         self.path, self.subject = Path(home) / "push" / "vapid.pem", subject
         if self.path.exists():
             self.key = serialization.load_pem_private_key(self.path.read_bytes(), None)
@@ -105,6 +105,9 @@ class Vapid:
         return f"vapid t={head}.{claims}.{b64u(r.to_bytes(32, 'big') + s.to_bytes(32, 'big'))}, k={self.public_key}"
 
 
+LAST_ERROR: dict[str, str] = {}  # push service host -> why the last send couldn't reach it (the Notifications panel)
+
+
 def send(sub: dict, message: dict, vapid: Vapid, ttl: int = 86400, urgency: str = "normal", topic: str | None = None) -> int:
     """POST one message to one subscription. Returns the push service's HTTP status: 201 sent, 404/410 the subscription
     is gone (the phone unsubscribed or reinstalled), anything else a failure to report."""
@@ -118,6 +121,11 @@ def send(sub: dict, message: dict, vapid: Vapid, ttl: int = 86400, urgency: str 
         with urllib.request.urlopen(req, timeout=15) as r:
             return r.status
     except urllib.error.HTTPError as e:
+        try:  # Apple and Google say why in the body ({"reason": "BadJwtToken"} and the like)
+            LAST_ERROR[urllib.parse.urlsplit(sub["endpoint"]).netloc] = e.read(300).decode("utf-8", "replace").strip()
+        except Exception:  # noqa: BLE001
+            pass
         return e.code
-    except (urllib.error.URLError, OSError):
+    except (urllib.error.URLError, OSError) as e:
+        LAST_ERROR[urllib.parse.urlsplit(sub["endpoint"]).netloc] = f"{type(e).__name__}: {getattr(e, 'reason', e)}"[:300]
         return 0

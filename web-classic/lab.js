@@ -249,9 +249,13 @@ function claimsOf(q) {
 function axesHtml(a) {
   if (!a) return "";
   const m = (on, label, title) => `<span class="ax ${on ? "on" : ""}" title="${esc(title)}">${on ? "✓" : "·"} ${label}</span>`;
-  const f = a.formal, ft = f === "full" ? "Lean" : f === "part" ? "Lean: parts only" : f === "registered" ? "Lean, listed" : "Lean";
+  const f = a.formal, ft = f === "full" ? "Lean" : f === "part" ? "Lean: parts only" : f === "kernel" ? "Lean: kernel only" : f === "registered" ? "Lean, listed" : "Lean";
+  const tip = f === "full" ? "kernel-checked in Lean 4 + Mathlib and statement-audited (formal-claims.json)"
+    : f === "part" ? "some named parts are kernel-checked in Lean and statement-audited; the claim as a whole is not"
+    : f === "kernel" ? "kernel-checked in Lean, but no statement audit is recorded as confirmed"
+    : f === "registered" ? "a theorem is listed in formal-claims.json; no passing kernel check is recorded" : "not formalized in Lean";
   return `<span class="axes">${m(a.informal, "proof checked", "an independent derivation or adversarial audit completed")}${m(a.computational, "re-run", "its computations reproduced independently")}`
-    + `<span class="ax ${f === "full" ? "on" : f === "part" ? "part" : ""}" title="${f === "part" ? "some named parts are kernel-checked in Lean; the claim as a whole is not" : "kernel-checked in Lean 4 + Mathlib and statement-audited (formal-claims.json)"}">${f === "full" ? "✓" : f === "part" ? "◐" : "·"} ${ft}</span></span>`;
+    + `<span class="ax ${f === "full" ? "on" : f === "part" || f === "kernel" ? "part" : ""}" title="${esc(tip)}">${f === "full" ? "✓" : f === "part" || f === "kernel" ? "◐" : "·"} ${ft}</span></span>`;
 }
 function claimRow(c, q) {
   const [cls, tier] = TIER(c.st), tag = q ? "a" : "div";

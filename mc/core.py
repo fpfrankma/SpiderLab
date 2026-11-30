@@ -30,17 +30,20 @@ import subprocess
 import threading
 import time
 import traceback
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 from . import formal, improve
 from .config import Config
 from .db import DB
 from .config import commit, commit_paths, git
-from .labs import FORMAT as LAB_FORMAT, blob_bytes, leak_scan, public_readme, publication_road, road_text, steward_workflow
+from .labs import FORMAT as LAB_FORMAT, blob_bytes, file_clashes, leak_scan, public_readme, publication_road, road_text, steward_workflow
 
 LIVE = {"starting", "running", "approval"}
 FEED_KINDS = ["user", "assistant", "approval", "turn", "system", "error", "verdict", "handoff", "suggestion"]
 VERDICT_RE = re.compile(r"VERDICT:\s*\**\s*(confirmed|problems found|problems|inconclusive)", re.I)
+VERDICT_LINE = re.compile(r"^[\s*_>#`-]*" + VERDICT_RE.pattern, re.I)  # the line begins with it (markup aside)
 NOTHING_RE = re.compile(r"^\W*nothing\W*$", re.I)
 # Autopilot: what its messages tell agents, and the nudge that keeps assigned research moving. How much runs is set by
 # each plan's weekly pace and the daily limits, never by whether the director happens to be around.
@@ -153,9 +156,10 @@ def _check_title(name: str, qid: str, focus: str, same_family: bool = False) -> 
 
 def verdict_of(report: str) -> str:
     """A checker's verdict, read only from the last non-empty line of its final message (the line it is told to end
-    with); a `VERDICT:` quoted earlier in the report, or a report that doesn't end with one, gives no verdict."""
+    with), and only when that line starts with `VERDICT:` (markup aside): a `VERDICT:` quoted earlier in the report, in
+    the middle of a sentence ("I can't give VERDICT: confirmed"), or a report that doesn't end with one gives no verdict."""
     lines = [x for x in (report or "").strip().splitlines() if x.strip()]
-    m = VERDICT_RE.search(lines[-1]) if lines else None
+    m = VERDICT_LINE.match(lines[-1]) if lines else None
     if not m:
         return "no verdict given"
     return {"confirmed": "confirmed", "inconclusive": "inconclusive"}.get(m.group(1).lower(), "problems found")
@@ -357,7 +361,19 @@ For each entry give: faithful, faithful for its stated part, weaker, different o
 LAB_CHECK["proof"], LAB_CHECK["trace"] = LAB_CHECK["audit"], LAB_CHECK["reproduction"]  # earlier names
 CHECK_NAMES = {"derivation": "Blind derivation", "audit": "Adversarial audit", "reproduction": "Evidence reproduction",
                "formalization": "Formalization", "statement": "Statement audit"}
-CHECK_KIND = {v: k for k, v in CHECK_NAMES.items()}  # a check session's kind, from its title
+CHECK_KIND = {v: k for k, v in CHECK_NAMES.items()}  # a check session's kind, from its title (sessions before 2026-11-29)
+
+
+def new_sid() -> str:
+    """A new session's id. A queued step's is chosen before its launch and kept in the step's reservation, so a restart
+    in between adopts exactly that session (start_item, _settle_launches)."""
+    return time.strftime("%m%d-") + secrets.token_hex(3)
+
+
+def check_kind(s: dict) -> str | None:
+    """A check session's kind: recorded when it was created (`check_kind`), else read from its title. The title can be
+    renamed, so a renamed formalization would otherwise skip the kernel check and keep the agent's own verdict."""
+    return s.get("check_kind") or CHECK_KIND.get(str(s.get("title") or "").split(":")[0])
 # With only one model family set up, an independent check runs on the same family as the work it checks. It still runs
 # (both subscriptions are recommended, neither is required) and says so everywhere: in its title, its brief, its
 # recorded verdict and the publication dialog. With both families set up nothing changes.
@@ -471,6 +487,7 @@ class Manager:
         self.providers: dict = {}
         # follow-ups typed while a session was busy, kept in the database so a restart doesn't drop them (flush_queues)
         self.queues: dict[str, list[dict]] = db.get_state("msg_queue", {}) or {}
+        self._boot = secrets.token_hex(4)  # this process: a queued message marked as being sent by another was cut off
         self.pending: dict[str, asyncio.Future] = {}
         self._tasks: set = set()
         self._starting: set[str] = set()  # queued steps being launched right now: a second start is refused
@@ -532,13 +549,13 @@ class Manager:
         providers set up here: a default whose provider isn't set up runs on the one that is, with a `note` for its
         history; a model the step names on a provider that isn't set up holds the step (`held`, the reason). With only
         one family set up, an independent check is a `same_family` audit. With both set up this changes nothing."""
-        named = str(model or "").strip() or None
+        named = self.current_model(str(model or "").strip() or None)
         if kind == "task":
             prov, model = provider or "codex", named
         else:
             d = self.lab_checks(pid, mode)
             prov = provider or d.get("provider") or ("codex" if mode == "formalization" else "claude")
-            model = named or ((d.get("model") or None) if not provider else None)
+            model = named or (self.current_model(d.get("model") or None) if not provider else None)
             if mode == "statement" and (f := self._formalizer(pid, qid)) and prov == f:  # always by the other family
                 prov, model, named = ("claude" if f == "codex" else "codex"), None, None
         out = {"provider": prov, "model": model, "note": "", "same_family": False, "held": None}
@@ -661,19 +678,22 @@ class Manager:
     async def create(self, provider: str, prompt: str, project: str | None = None, model: str | None = None,
                      repo: str | None = None, title: str | None = None, mode: str | None = None,
                      parent: str | None = None, relation: str | None = None, target: str | None = None,
-                     via: dict | None = None, base: str | None = None) -> dict:
+                     via: dict | None = None, base: str | None = None, check_kind: str | None = None,
+                     sid: str | None = None) -> dict:
         p = self.provider(provider)
         if not prompt.strip():
             raise ValueError("a session starts with a message")
         if project and project not in self.cfg.projects:
             raise ValueError(f"unknown project {project}")
-        sid = time.strftime("%m%d-") + secrets.token_hex(3)
+        if sid and (not re.fullmatch(r"\d{4}-[0-9a-f]{6}", sid) or self.db.session(sid)):
+            raise ValueError(f"session id {sid} is taken or malformed")
+        sid = sid or new_sid()
         if repo is None and project:
             repo = self.cfg.projects[project].get("default_repo")
         s = {"id": sid, "provider": provider, "model": model or None, "project": project,
              "title": (title or _title(prompt))[:120], "status": "starting", "repo": repo, "mode": mode,
              "created": time.time(), "updated": time.time(), "parent": parent, "relation": relation,
-             "target": target, "archived": 0}
+             "target": target, "archived": 0, **({"check_kind": check_kind} if check_kind else {})}
         self.db.add_session(s)
         self.hub.publish({"type": "session", "session": self.db.session(sid)})
         self.emit(sid, "user", {"text": prompt, "via": via})
@@ -890,20 +910,30 @@ class Manager:
             return False
         if q[0].get("via") and self.draining():
             return True  # Spider Lab's own message: it waits out the deploy's drain (flush_queues sends it after the restart)
+        if q[0].get("sending") == self._boot:
+            return True  # being sent right now
         try:
             self.monitor.check(s["provider"])
         except Blocked as e:
             self.emit(s["id"], "system", {"text": f"Queued message held: {e}"})
             return True
-        m = q.pop(0)
+        # (2026-11-29 review) it stays in the saved queue, marked as being sent, until the provider has it: until then it
+        # was taken off first, so a crash during the hand-off lost it. A mark left by an earlier process means a restart
+        # cut the hand-off short: it's sent again (it may have arrived once already).
+        m = q[0]
+        again = bool(m.get("sending"))
+        m["sending"] = self._boot
         self._save_msgs()
-        self.emit(s["id"], "system", {"text": note})
+        self.emit(s["id"], "system", {"text": "Sending again a message a restart cut off mid-delivery (it may have arrived once)."
+                                      if again else note})
         try:
             await self.provider(s["provider"]).send(s, m["text"])
-        except Exception:
-            self.queues.setdefault(s["id"], []).insert(0, m)  # not delivered: it stays queued
+        except BaseException:
+            m.pop("sending", None)  # not delivered: it stays queued
             self._save_msgs()
             raise
+        self.queues[s["id"]] = [x for x in self.queues.get(s["id"]) or [] if x is not m]
+        self._save_msgs()
         return True
 
     async def flush_queues(self):
@@ -1072,6 +1102,11 @@ class Manager:
         settings), else the platform's `publish`."""
         return self.lab_conf(pid).get("publish") or self.cfg.get("publish") or {}
 
+    def _publishing(self) -> asyncio.Lock:
+        if not hasattr(self, "_publish_lock"):
+            self._publish_lock = asyncio.Lock()
+        return self._publish_lock
+
     def _publish_work(self, pid: str, pc: dict) -> Path:
         """The local clone of a publication destination (one per destination; the platform's keeps its old name)."""
         own = bool(self.lab_conf(pid).get("publish"))
@@ -1101,8 +1136,10 @@ class Manager:
                 or any(_same_url(url, r.get("url")) for r in self.cfg.repos.values())):
             raise ValueError("the publication repository is one of the labs' research repositories: refusing to publish into it")
         s, branch, date = d["spec"], pc.get("branch", "main"), time.strftime("%Y-%m-%d")
-        name, folder = (d.get("lab") or {}).get("name", pid), f"{pid}/{date}-{slug}"
+        name = (d.get("lab") or {}).get("name", pid)
         work, clone = self._publish_work(pid, pc), self.cfg.dir / "repos" / s["repo"]
+        if clash := file_clashes(pub.get("files") or []):  # (the gate says so first; this is the backstop)
+            raise ValueError(clash)
 
         def run():
             if not (work / ".git").exists():
@@ -1114,7 +1151,14 @@ class Manager:
             if have:
                 git(work, "reset", "-q", "--hard")
             git(work, "clean", "-q", "-fdx")
+            # publishing it again (a corrected version, or a retry after a crash past the push) updates its own folder
+            # instead of adding a second dated one, and leaves nothing of the earlier version behind
+            have_own = _own_folders(work / pid, slug)
+            folder = f"{pid}/{have_own[0].name}" if have_own else f"{pid}/{date}-{slug}"
             dest = work / folder
+            if dest.is_dir():
+                git(work, "rm", "-r", "-q", "--ignore-unmatch", folder)
+                shutil.rmtree(dest, ignore_errors=True)
             dest.mkdir(parents=True, exist_ok=True)
             for f in pub.get("files") or []:  # exactly the blobs the gate and the leak scan read (labs.file_blobs)
                 blob = (pub.get("file_blobs") or {}).get(str(f))
@@ -1130,10 +1174,13 @@ class Manager:
             (dest / "README.md").write_text(readme, encoding="utf-8")
             index = work / "README.md"
             head = index.read_text(encoding="utf-8") if index.exists() else "# Research notes\n\nResults from our labs, each with how it was checked.\n"
+            head = "".join(x for x in head.splitlines(True) if f"]({folder}/)" not in x)  # its earlier line, if any
             index.write_text(head.rstrip() + f"\n{line}\n", encoding="utf-8")
             commit_paths(work, [folder, "README.md"], f"Publish: {pub.get('title') or slug}")
             git(work, "push", "-q", "origin", f"HEAD:{branch}")
-        await asyncio.to_thread(run)
+            return folder
+        async with self._publishing():  # one publish or withdrawal at a time: they share the publishing checkout
+            folder = await asyncio.to_thread(run)
         link = f"https://github.com/{pc['repo']}/tree/{branch}/{folder}" if pc.get("repo") else f"{url}#{folder}"
         if st := self.steward_of(pid, live=False):
             self._spawn(self.send(st["id"], f"The director published “{pub.get('title') or slug}” at {link} on {date}. Record it in "
@@ -1157,7 +1204,7 @@ class Manager:
             git(work, "checkout", "-q", "-B", branch, f"origin/{branch}")
             git(work, "reset", "-q", "--hard")
             git(work, "clean", "-q", "-fdx")
-            gone = [p for p in (work / pid).glob(f"*-{slug}") if p.is_dir()] if (work / pid).is_dir() else []
+            gone = _own_folders(work / pid, slug)
             if not gone:
                 raise ValueError(f"`{slug}` isn't in the public repository")
             for p in gone:
@@ -1169,7 +1216,8 @@ class Manager:
             commit_paths(work, [g.relative_to(work).as_posix() for g in gone] + ["README.md"], f"Withdraw: {slug}")
             git(work, "push", "-q", "origin", f"HEAD:{branch}")
             return [g.relative_to(work).as_posix() for g in gone]
-        folders = await asyncio.to_thread(run)
+        async with self._publishing():
+            folders = await asyncio.to_thread(run)
         s = labs.spec(pid) or {}
         if st := self.steward_of(pid, live=False):
             self._spawn(self.send(st["id"], f"The director withdrew the publication `{slug}` from the public repository ({', '.join(folders)}). "
@@ -1266,7 +1314,7 @@ class Manager:
         return {"session": st["id"]}
 
     async def lab_check(self, pid: str, labs, qid: str, kind: str = "audit", provider: str | None = None,
-                        model: str | None = None, focus: str = "") -> dict:
+                        model: str | None = None, focus: str = "", sid: str | None = None) -> dict:
         """An independent check of one question's claims, in one of three modes that are different evidence and
         are never conflated: blind derivation (statement and background only, no proof), adversarial audit (the
         proof, attacked), evidence reproduction (artifacts re-run). Never the authors' conversations. The verdict,
@@ -1307,13 +1355,14 @@ class Manager:
         blind = kind == "derivation"
         r = await self.create(provider, prompt, project=pid, model=model, repo="" if blind else s["repo"], relation="verify",
                               title=_check_title(CHECK_NAMES[kind], qid, focus, same), target=f"lab:{pid}:{qid}",
-                              base=None if blind else s["base"], mode="auto" if provider == "claude" else None)
+                              base=None if blind else s["base"], mode="auto" if provider == "claude" else None, check_kind=kind,
+                              sid=sid)
         if run["note"]:
             self.emit(r["id"], "system", {"text": run["note"] + ".", "provider_note": run["note"]})
         return {"session": r["id"], "runner": run}
 
     async def lab_investigate(self, pid: str, labs, qid: str, provider: str | None = None, model: str | None = None,
-                              task: str = "") -> dict:
+                              task: str = "", sid: str | None = None) -> dict:
         """Research work starts from a question: the session is linked to it and briefed from the registry, so
         the steward and the director see the work under the question it serves."""
         if not task.strip():
@@ -1341,7 +1390,7 @@ class Manager:
                  f"# The director's task\n{task.strip()}")
         r = await self.create(provider, brief, project=pid, model=model, repo=s["repo"], title=f"{qid}: {_title(task)}"[:120],
                               relation="investigation", target=f"lab:{pid}:{qid}", base=s["base"],
-                              mode="auto" if provider == "claude" else None)
+                              mode="auto" if provider == "claude" else None, sid=sid)
         if run["note"]:
             self.emit(r["id"], "system", {"text": run["note"] + ".", "provider_note": run["note"]})
         return {"session": r["id"], "runner": run}
@@ -1372,7 +1421,7 @@ class Manager:
         _, pid, qid = s["target"].split(":", 2)
         last = self.db.recent_events(s["id"], 0, 1, ("assistant",))
         report = (last[0]["data"].get("text") or "") if last else ""
-        if CHECK_KIND.get(str(s.get("title") or "").split(":")[0]) == "formalization":
+        if check_kind(s) == "formalization":
             self.update(s["id"], verdict="pending")
             self.emit(s["id"], "system", {"text": f"{self.KERNEL_START} (clean build, #print axioms)."})
             self._spawn(self._formal_done(s, pid, qid, report))
@@ -1388,7 +1437,7 @@ class Manager:
         out = []
         for s in self.db.sessions(include_archived=True):
             if (s.get("verdict") != "pending" or s.get("relation") != "verify" or s.get("status") in LIVE or not s.get("target")
-                    or CHECK_KIND.get(str(s.get("title") or "").split(":")[0]) != "formalization"):
+                    or check_kind(s) != "formalization"):
                 continue
             tail = self.db.recent_events(s["id"], 0, 40, ("system", "verdict"))
             started = [e for e in tail if e["kind"] == "system" and (e["data"].get("text") or "").startswith(self.KERNEL_START)]
@@ -1419,10 +1468,20 @@ class Manager:
                 res = await asyncio.to_thread(self.kernel_check, s, pid)
             if not res.get("resource"):
                 break
-        verdict = ("confirmed" if res["ok"] else "inconclusive" if not res["entries"] or res.get("resource") else "problems found")
-        self.emit(s["id"], "system", {"text": formal.summary(res), "formal": {k: res.get(k) for k in ("ok", "entries", "problems", "commit", "dirty", "resource", "log_file")}})
+        # The worktree holds every question's theorems (a branch carries the ones merged before it): only this question's
+        # own registered theorems can confirm its formalization. None of them means nothing was formalized for it.
+        own = [e for e in res.get("entries") or [] if str(e.get("claim") or "").partition(":")[0].strip() == qid]
+        verdict = ("inconclusive" if not res["entries"] or res.get("resource") else "problems found" if not res["ok"]
+                   else "confirmed" if own and not res.get("lean_dirty") else "inconclusive")
+        text = (f"Spider Lab committed the formalization's lean/ files first ({res['committed']}).\n" if res.get("committed") else "") \
+            + formal.summary(res) + ("" if own or not res["entries"] or res.get("resource") else
+                                     f"\nNone of the theorems it checked is registered for {qid} (lean/formal-claims.json), so "
+                                     f"nothing was formalized for {qid}: inconclusive.") \
+            + ("\nlean/ has changes no commit holds (Spider Lab couldn't commit them), so the check doesn't describe a commit: "
+               "inconclusive until they're committed." if own and res["ok"] and res.get("lean_dirty") else "")
+        self.emit(s["id"], "system", {"text": text, "formal": {k: res.get(k) for k in ("ok", "entries", "problems", "commit", "dirty", "resource", "log_file")}})
         self._record_check(s, pid, qid, verdict, f"{report}\n\n--- Spider Lab's kernel check (this decides the verdict) ---\n"
-                                                 f"{formal.summary(res)}")
+                                                 f"{text}")
 
     def kernel_check(self, s: dict, pid: str, only: list[str] | None = None) -> dict:
         """formal.check on a session's worktree against the lab repository's pinned Lean and Mathlib (its base branch)."""
@@ -1436,8 +1495,14 @@ class Manager:
             pinned[name] = r.stdout if r.returncode == 0 else b""
         if not s.get("cwd") or not Path(s["cwd"]).exists():
             return {"ok": False, "entries": [], "problems": ["the session has no worktree"], "log": ""}
+        committed = formal.commit_lean(Path(s["cwd"]))  # what it checks is then a commit, which Spider Lab pushes
+        with contextlib.suppress(OSError):
+            formal.prune_logs(self.cfg.dir / "kernel-logs", float((self.cfg.get("kernel_logs") or {}).get("keep_days") or 14))
         log = self.cfg.dir / "kernel-logs" / f"{s['id']}-{time.strftime('%Y%m%d-%H%M%S')}.log.gz"
-        return formal.check(self.cfg.dir, Path(s["cwd"]), pinned, only, log_file=log)
+        res = formal.check(self.cfg.dir, Path(s["cwd"]), pinned, only, log_file=log)
+        if committed:
+            res["committed"] = committed
+        return res
 
     def _record_check(self, s: dict, pid: str, qid: str, verdict: str, report: str):
         self.update(s["id"], verdict=verdict)
@@ -1477,8 +1542,9 @@ class Manager:
         if not hit:  # a turn that ended before start_item recorded its session: the step still marked as launching
             s = self.db.session(sid) or {}
             rel = {"investigation": "task", "verify": "check"}.get(s.get("relation") or "")
-            hit = next((i for i in items if i.get("launching") and i["status"] in WAITING and i["kind"] == rel
-                        and s.get("target") == f"lab:{i['lab']}:{i['question']}" and (s.get("created") or 0) >= i["launching"]["ts"] - 5), None)
+            hit = next((i for i in items if i.get("launching") and i["status"] in WAITING and (
+                i["launching"].get("session") == sid if i["launching"].get("session") else
+                (i["kind"] == rel and s.get("target") == f"lab:{i['lab']}:{i['question']}" and (s.get("created") or 0) >= i["launching"]["ts"] - 5))), None)
             if hit:
                 by = hit.pop("launching").get("by") or "queue"
                 hit.update(session=sid, started=s.get("created") or time.time(), started_by=by, sessions=(hit.get("sessions") or []) + [sid])
@@ -1646,7 +1712,7 @@ class Manager:
         for i in items:
             (old if i["status"] in TERMINAL and (i.get("closed") or i.get("started") or i["added"]) < cut else keep).append(i)
         if old:
-            self.db.set_state("work_archive", (self.db.get_state("work_archive", []) + old)[-5000:])
+            self.db.set_state("work_archive", self.db.get_state("work_archive", []) + old)  # all of them (it was capped at 5,000)
         self.db.set_state("work_queue", keep)
         self.hub.publish({"type": "queue"})
 
@@ -1657,10 +1723,19 @@ class Manager:
         """The models a step can name for a provider: Claude's configured list (without "default"), and the ones the Codex
         account offers (its model/list, read when Codex starts; empty until then)."""
         if provider == "claude":
-            return [m for m in self.cfg.provider("claude").get("models") or [] if m and m != "default"]
+            return list(dict.fromkeys(self.current_model(m) for m in self.cfg.provider("claude").get("models") or [] if m and m != "default"))
         if provider == "codex":
             return [m["id"] for m in getattr(self.providers.get("codex"), "models", None) or [] if not m.get("hidden")]
         return []
+
+    def current_model(self, model: str | None) -> str | None:
+        """A model retired in favour of a newer one runs as that one (providers.<name>.replaced, e.g. Fable 5.1 by 5.2):
+        the configured model list, steps queued before the change and a steward still naming the old one all get the
+        new model, and each session records the model it actually ran on."""
+        for p in ("claude", "codex"):
+            if model and (new :=(self.cfg.provider(p).get("replaced") or {}).get(model)):
+                return new
+        return model
 
     def models_text(self) -> str:
         """The models a steward can put on a step, for its brief."""
@@ -1670,7 +1745,7 @@ class Manager:
     def _step_model(self, provider: str | None, model: str | None) -> tuple:
         """A step's provider and model: a model alone picks its provider, and a model the provider doesn't offer is
         refused with the list it does offer."""
-        model = str(model or "").strip() or None
+        model = self.current_model(str(model or "").strip() or None)
         if not model:
             return (provider if provider in ("codex", "claude") else None), None
         if provider not in ("codex", "claude"):
@@ -1905,15 +1980,23 @@ class Manager:
         """Steps started in the last 24 hours: one lab's, or every lab's (None)."""
         return [e for e in self.db.get_state("autopilot_log", []) if pid in (None, e.get("pid")) and time.time() - e["ts"] < 86400]
 
+    def daily_cap(self, pid: str) -> int | None:
+        """The steps Spider Lab may start by itself in a lab a day: the lab's own setting, else the platform's
+        (autopilot.max_per_day, default 4). 0 is no cap (None), as for every count limit here: a direction's weekly
+        steps, Fable runs, launches on an unreported plan."""
+        own = self.lab_conf(pid).get("max_per_day")
+        v = (self.cfg.get("autopilot") or {}).get("max_per_day", 4) if own is None else own
+        return int(v or 0) or None
+
     def availability(self, pid: str, cpu: dict | None = None) -> dict:
         """What the lab can spend right now: today's launches and how many started steps are running (each lab its own),
         each plan against its even weekly line, a plan's daily launches when it doesn't report weekly use, and today's
         Fable run (those are one plan's, so shared by every lab), and this PC's CPU."""
         ap, today, every = self.cfg.get("autopilot") or {}, self._today(pid), self._today(None)
         auto = [e for e in today if e.get("by") != "director"]
-        own = self.lab_conf(pid)  # a lab's own daily launches and steps at once, over the platform's (lab settings)
+        own = self.lab_conf(pid)  # a lab's own steps at once, over the platform's (lab settings)
         # unknown_daily and fable_per_day: 0 is no daily cap
-        cap, unknown = int(own.get("max_per_day") or ap.get("max_per_day", 4)), int((self.cfg.get("pace") or {}).get("unknown_daily", 1) or 0)
+        cap, unknown = self.daily_cap(pid), int((self.cfg.get("pace") or {}).get("unknown_daily", 1) or 0)
         fcap = int(ap.get("fable_per_day", 1) or 0)
         fable = [e for e in every if "fable" in str(e.get("model", "")).lower()]
         log = [e for e in self.db.get_state("autopilot_log", []) if e.get("pid") == pid]
@@ -1921,7 +2004,7 @@ class Manager:
         provs = {p: {**v, "today": len([e for e in every if e.get("provider") == p]), "cap": (unknown or None) if v["state"] == "unknown" else None}
                  for p, v in self.pace().items()}
         return {"enabled": pid in (ap.get("labs") or []),
-                "launches": {"used": len(auto), "cap": cap, "frees": min(e["ts"] for e in auto) + 86400 if len(auto) >= cap else None},
+                "launches": {"used": len(auto), "cap": cap, "frees": min(e["ts"] for e in auto) + 86400 if cap and len(auto) >= cap else None},
                 "running": len(running), "max_concurrent": int(own.get("max_concurrent") or ap.get("max_concurrent", 2)),
                 "fable": {"used": len(fable), "cap": fcap or None, "frees": min((e["ts"] for e in fable), default=0) + 86400 if fable and fcap else None},
                 "providers": provs,
@@ -2094,7 +2177,9 @@ class Manager:
 
     def _settle_launches(self, items: list[dict]) -> bool:
         """After a restart, a step still marked as launching either got its session before the crash (adopt it: the
-        step is started, so it isn't launched a second time) or didn't (it waits again)."""
+        step is started, so it isn't launched a second time) or didn't (it waits again). The reservation names the session
+        id chosen before the launch, so the session adopted is exactly the step's own (reservations from before
+        2026-11-29 carry none and are matched by question, kind and time, which could swap two steps on one question)."""
         changed = False
         taken = {x for i in items for x in [i.get("session"), *(i.get("sessions") or [])] if x}
         for i in items:
@@ -2105,8 +2190,12 @@ class Manager:
             if i["status"] not in WAITING:
                 continue
             rel = "investigation" if i["kind"] == "task" else "verify"
-            cands = [x for x in self.db.sessions(include_archived=True) if x.get("target") == f"lab:{i['lab']}:{i['question']}"
-                     and x.get("relation") == rel and (x.get("created") or 0) >= mark["ts"] - 5 and x["id"] not in taken]
+            if mark.get("session"):
+                own = self.db.session(mark["session"])
+                cands = [own] if own and own["id"] not in taken else []
+            else:
+                cands = [x for x in self.db.sessions(include_archived=True) if x.get("target") == f"lab:{i['lab']}:{i['question']}"
+                         and x.get("relation") == rel and (x.get("created") or 0) >= mark["ts"] - 5 and x["id"] not in taken]
             if cands:
                 x = min(cands, key=lambda c: c.get("created") or 0)
                 taken.add(x["id"])
@@ -2126,16 +2215,17 @@ class Manager:
         if it["status"] not in WAITING or iid in self._starting:
             raise ValueError("it has already started")
         self._starting.add(iid)
-        self._reserve(iid, {"ts": time.time(), "by": by})  # durable: a crash from here on is settled by recover()
+        sid = new_sid()  # chosen now and kept in the reservation: a restart adopts exactly this session, never a lookalike
+        self._reserve(iid, {"ts": time.time(), "by": by, "session": sid})  # durable: a crash from here on is settled by recover()
         try:
             pid, kind, qid, mode = it["lab"], it["kind"], it["question"], it.get("mode") or "audit"
             if kind == "task":
                 text = it["text"] + (f"\n\nWhat counts as done: {it['done_when']}" if it.get("done_when") else "")
                 if it.get("resumes"):
                     text += "\n\n" + await asyncio.to_thread(self.handoff_package, it["resumes"], it)
-                r = await self.lab_investigate(pid, labs, qid, it.get("provider") or None, it.get("model") or None, task=text)
+                r = await self.lab_investigate(pid, labs, qid, it.get("provider") or None, it.get("model") or None, task=text, sid=sid)
             else:
-                r = await self.lab_check(pid, labs, qid, mode, it.get("provider"), it.get("model") or None, focus=it["text"])
+                r = await self.lab_check(pid, labs, qid, mode, it.get("provider"), it.get("model") or None, focus=it["text"], sid=sid)
         except BaseException:
             self._reserve(iid, None)  # it never started: back to waiting
             raise
@@ -2253,13 +2343,15 @@ class Manager:
                     _move(it, "blocked", "mission control", f"{what}: the steward re-plans it")
                     notes.append(f"step {it['id']} ({it['question']}: {_title(it['text'])}) was interrupted {it.get('attempts')} "
                                  "times and is blocked: re-plan it (reopen it, or queue a smaller step)")
+                elif s and not s.get("ref"):  # its session never opened a thread: the provider failed (or a restart cut
+                    # its start short, leaving it idle), not the step. Before 2026-11-29 an idle one was "resumed" here:
+                    # it got only the carry-on message, never its brief, and the step spent a resume on it.
+                    it["start_fails"] = int(it.get("start_fails") or 0) + 1
+                    _move(it, "queued", "mission control", f"requeued: its session never started (start failure {it['start_fails']})")
                 elif s and s["status"] == "idle":  # the same session, its context intact: ask it to carry on
                     it["attempts"] = int(it.get("attempts") or 0) + 1
                     _move(it, "started", "mission control", f"resumed in session {s['id']} (attempt {it['attempts']})")
                     self._spawn(self._resume(s["id"]))
-                elif s and not s.get("ref"):  # its session never opened a thread: the provider failed, not the step
-                    it["start_fails"] = int(it.get("start_fails") or 0) + 1
-                    _move(it, "queued", "mission control", f"requeued: its session never started (start failure {it['start_fails']})")
                 else:  # the session can't continue: the step goes round again in a new session, with the handoff
                     it.update(attempts=int(it.get("attempts") or 0) + 1, resumes=it.get("session"))
                     _move(it, "queued", "mission control", "requeued to continue in a new session")
@@ -2413,11 +2505,46 @@ class Manager:
         ahead = git(wt, "rev-list", "--count", "HEAD", "--not", "--remotes=origin", check=False, timeout=30).stdout.strip()
         if not ahead.isdigit() or int(ahead) == 0:
             return None
+        # never to a public repository (2026-11-29: the TCG lab lists the public pre-registration repo, so a check there
+        # would have published its work as a branch); when GitHub can't say, not now (a later pass tries again)
+        public = self._repo_public(x.get("repo") or "")
+        if public is not False:
+            held = self.__dict__.setdefault("_held_public", set())
+            if public and x["id"] not in held:
+                held.add(x["id"])
+                self.emit(x["id"], "system", {"text": f"Spider Lab didn't push this session's work: {x.get('repo')} is public "
+                                                      f"on GitHub, and a session's work only goes to a private repository. It "
+                                                      f"stays in this session's worktree, on {branch}."})
+            return None
         if git(wt, "push", "-q", "origin", f"HEAD:refs/heads/{branch}", check=False, timeout=180).returncode != 0:
             return None
         sha = git(wt, "rev-parse", "--short", "HEAD", check=False).stdout.strip()
         self.emit(x["id"], "system", {"text": f"Spider Lab pushed this session's work to GitHub: origin/{branch} at {sha}."})
         return sha
+
+    def _repo_public(self, repo: str) -> bool | None:
+        """Whether a lab repository is public on GitHub: True, False (private, or not on GitHub at all), or None (GitHub
+        didn't answer). Asked without credentials, so only a public repository is found; kept for six hours."""
+        url = str((self.cfg.repos.get(repo) or {}).get("url") or "")
+        m = re.match(r"(?:https://|git@)github\.com[/:]([\w.-]+)/([\w.-]+?)(?:\.git)?/?$", url)
+        if not m:
+            return False
+        seen = self.__dict__.setdefault("_visibility", {})
+        if repo in seen and time.time() - seen[repo][0] < 6 * 3600:
+            return seen[repo][1]
+        req = urllib.request.Request(f"https://api.github.com/repos/{m[1]}/{m[2]}",
+                                     headers={"User-Agent": "spiderlab", "Accept": "application/vnd.github+json"})
+        try:
+            with urllib.request.urlopen(req, timeout=15) as r:
+                public = json.loads(r.read()).get("private") is False
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                return None  # rate-limited or failing: unknown
+            public = False  # a private repository is a 404 to an anonymous caller
+        except (OSError, ValueError):
+            return None
+        seen[repo] = (time.time(), public)
+        return public
 
     def starving(self, pid: str, d: dict | None) -> list[str]:
         """What could take work for this lab right now but has nothing queued that would use it: a plan with headroom
@@ -2768,6 +2895,13 @@ class Manager:
         if not s:
             raise ValueError(f"no session {sid}")
         return s
+
+
+def _own_folders(root: Path, slug: str) -> list[Path]:
+    """A publication's folders in the public repository: exactly <date>-<slug> (`*-{slug}` also matched other
+    publications ending in it: withdrawing "bound" took "lower-bound" down too)."""
+    own = re.compile(rf"\d{{4}}-\d{{2}}-\d{{2}}-{re.escape(slug)}")
+    return sorted(p for p in root.iterdir() if p.is_dir() and own.fullmatch(p.name)) if root.is_dir() else []
 
 
 def _same_url(a, b) -> bool:

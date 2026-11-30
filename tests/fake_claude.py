@@ -85,7 +85,10 @@ class FakeClaude:
 
     async def receive_messages(self):
         while True:
-            yield await self.q.get()
+            m = await self.q.get()
+            if m is None:  # (a test's) the CLI process exited: the SDK's stream just ends
+                return
+            yield m
 
     async def interrupt(self):
         self.interrupted = True

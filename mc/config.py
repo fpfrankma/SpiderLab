@@ -37,16 +37,17 @@ BILLING_ENV = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_T
 DEFAULTS = {
     "server": {"host": "127.0.0.1", "port": 8770},
     "providers": {
-        "claude": {"enabled": True, "cli_path": None, "models": ["default", "opus", "sonnet", "haiku", "claude-fable-5-1"],
-                   "permission_mode": "auto"},
+        "claude": {"enabled": True, "cli_path": None, "models": ["default", "opus", "sonnet", "haiku", "claude-fable-5-2"],
+                   # a retired model and the one that runs in its place (Manager.current_model)
+                   "replaced": {"claude-fable-5-1": "claude-fable-5-2"}, "permission_mode": "auto"},
         "codex": {"enabled": True, "cli_path": "codex", "model": None, "sandbox": "workspace-write",
                   "approval_policy": "on-request", "approvals_reviewer": "auto_review", "allow_credits": False},
         "manual": {"enabled": True, "targets": ["ChatGPT app", "Claude app"]},
     },
     "farm": {"server": None, "token_from": "~/.farm.json", "poll_seconds": 120},
     # Who checks by default, per verification mode: a different family from the labs' GPT-6.2 researchers.
-    "lab_checks": {"audit": {"provider": "claude", "model": "claude-fable-5-1"},
-                   "derivation": {"provider": "claude", "model": "claude-fable-5-1"},
+    "lab_checks": {"audit": {"provider": "claude", "model": "claude-fable-5-2"},
+                   "derivation": {"provider": "claude", "model": "claude-fable-5-2"},
                    "reproduction": {"provider": "claude", "model": None}},
     "repo_fetch_minutes": 15,
     "context_chars": 12000,
