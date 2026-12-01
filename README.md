@@ -4,7 +4,8 @@ Spider Lab is an orchestration system for running research labs with AI agents. 
 (ChatGPT models) as persistent research sessions. A human director sets the agenda and makes the consequential
 calls; research questions, claims and evidence live in a git-backed registry, not in chat transcripts. Each claim is
 checked by independent agents from a different model family, with proofs formalized in Lean 4 where possible. The
-lab's own operation is measured, so changes to it can be judged against a baseline.
+lab's own operation is measured, so changes to it can be judged against a baseline. Its mathematics lab has published Lean 4 proofs of lower bounds
+on the fractional chromatic number of planar graphs without four-cycles.
 
 It runs on one machine, on the director's own Claude and ChatGPT subscriptions, and is used daily to run two labs: a
 mathematics lab and a computational game-theory lab. One published output so far is a
