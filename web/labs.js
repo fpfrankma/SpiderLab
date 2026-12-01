@@ -617,9 +617,13 @@ function publications(d) {
     const kind = String(p.kind || "result").toLowerCase(), isPublic = ["result", "note"].includes(kind), st = String(p.status || "draft").toLowerCase();
     const sec = p.sections || {}, post = String(sec.Post || "").trim(), note = String(sec["Author note"] || "").trim();
     const link = (href, label) => `<a class="btn sm" href="${esc(href)}" target="_blank" rel="noopener noreferrer">${label}${icon("ext", 13)}</a>`;
+    let rel = null;
     const actions = isPublic
       ? (st === "published" && p.url ? link(p.url, "View on GitHub") + (post ? link(`https://x.com/intent/post?text=${encodeURIComponent(post)}&url=${encodeURIComponent(p.url)}`, "Draft the post on X") : "")
-          + (/^[\w.-]+\/[\w.-]+$/.test(d.publish_to || "") ? link(`https://github.com/${d.publish_to}/releases/new?tag=${encodeURIComponent(p.slug + "-v1")}&target=main&title=${encodeURIComponent(p.title || p.slug)}&body=${encodeURIComponent(`${p.title || p.slug}\n\n${p.url}\n\nA GitHub release is archived by Zenodo, which gives it a citable DOI.`)}`, "Make a citable release (DOI)") : "")
+          // the DOI belongs to the result's own release (its repository and tag), never to the index (2026-11-30: the
+          // old link made a new "<slug>-v1" tag in research-notes, which would have minted a DOI for the index entry)
+          + ((rel = releaseOf(p)) ? link(`https://github.com/${rel.repo}/releases/tag/${encodeURIComponent(rel.tag)}`, "The release")
+             + link(releaseForm(p, rel, p.url), "Make a citable release (DOI)") : "")
           + `<button class="btn ghost sm" data-act="withdraw" data-withdraw="${esc(p.slug)}">Withdraw…</button>`
         : `<button class="btn primary sm" data-act="publish" data-publish="${esc(p.slug)}" ${(p.gate || []).length || !d.publish_to ? "disabled" : ""}>Publish${/^[\w.-]+\/[\w.-]+$/.test(d.publish_to || "") ? " to GitHub" : ""}…</button>`)
       : (note ? `<a class="btn sm" href="mailto:${esc(p.author_email || "")}?subject=${encodeURIComponent(p.title || "")}&body=${encodeURIComponent(note)}">Draft the email</a>` : "");
@@ -649,7 +653,10 @@ function publishDialog(slug) {
     ${(p.same_family || []).length ? `<div class="small note warn"><b>Checked by the same model family</b>: ${p.same_family.length === 1 ? "this check was a" : "these checks were each a"} same-family audit (only one provider configured): ${p.same_family.map((t) => esc(t.replace(" · same-family audit (only one provider configured)", ""))).join("; ")}.</div>` : ""}
     <div class="md pubpreview">${md(p.preview || "")}</div>
     ${(p.files || []).length ? `<div class="t3 small">Files: ${p.files.map(esc).join(", ")}</div>` : ""}
-    ${String(p.formal_exception || "").trim() ? `<div class="small note warn"><b>Not formalized in Lean</b> (the record's formal_exception): ${esc(String(p.formal_exception).trim())}</div>` : ""}
+    ${p.release_plan ? `<div class="small note">${p.release_plan.push
+      ? `Publish first pushes the release to <strong>${esc(p.release_plan.repo)}</strong>: the staged folder's ${p.release_plan.files} files as one commit on ${esc(p.release_plan.branch)}${p.release_plan.base ? ` (on top of ${esc(p.release_plan.base)})` : ""}, tagged <strong>${esc(p.release_plan.tag)}</strong>. Then it adds the entry below, which links the release.`
+      : `The entry below links the release already public at <strong>${esc(p.release_plan.repo)}</strong>, tag ${esc(p.release_plan.tag)}.`}</div>` : ""}
+    ${String(p.formal_exception || "").trim() ? `<div class="small note warn"><b>Lean left out or partial</b> (the record's formal_exception): ${esc(String(p.formal_exception).trim())}</div>` : ""}
     ${(p.sections || {}).Post ? `<div class="t3 small">The post you can send afterwards: “${esc(String(p.sections.Post).trim())}”</div>` : ""}
     <label class="check small"><input type="checkbox" name="read"> I've read what goes public above, files included</label>
     <label class="check small"><input type="checkbox" name="authors"> The authors whose work this concerns have been told, or it isn't needed</label>
@@ -664,10 +671,36 @@ function publishDialog(slug) {
     try {
       // the approval names exactly what the dialog showed (labs.manifest_sha)
       const r = await act(() => api(`/api/labs/${LAB.cur}/publish`, { slug, authors_ok: true, manifest: p.manifest }), "Published");
+      if (r && r.release) return releasedDialog(p, r);
       closeDialog();
       if (r && r.url) window.open(r.url, "_blank", "noopener");
     } catch { goBtn.disabled = false; goBtn.classList.remove("pending"); goBtn.textContent = "Publish"; }
   };
+}
+// After Publish pushed and tagged a release: GitHub's new-release form for that tag, filled in, one tap away. Publishing
+// the GitHub release is what Zenodo archives and gives a DOI, and a DOI is permanent, so that click stays the director's
+// (2026-11-30: no API keys). Links, not window.open: a phone blocks windows opened after the request comes back.
+// A record's `release: owner/repo@tag` (labs.parse_release), or null.
+function releaseOf(p) {
+  const m = String(p.release || "").match(/^\s*(?:https?:\/\/github\.com\/)?([A-Za-z0-9][\w.-]*)\/([\w.-]+?)(?:\.git)?\s*@\s*(\w[\w./+-]*)\s*$/);
+  return m ? { repo: `${m[1]}/${m[2]}`, tag: m[3] } : null;
+}
+// GitHub's new-release form for the result's own tag, filled in: title, the record's public text, the index entry.
+function releaseForm(p, rel, entryUrl) {
+  const title = `${p.title || p.slug} (${rel.tag})`;
+  const notes = `${String((p.sections || {})["Public text"] || "").trim().slice(0, 1500)}${entryUrl ? `\n\nIndex entry: ${entryUrl}` : ""}`;
+  return `https://github.com/${rel.repo}/releases/new?tag=${encodeURIComponent(rel.tag)}&title=${encodeURIComponent(title)}&body=${encodeURIComponent(notes)}`;
+}
+function releasedDialog(p, r) {
+  const rel = r.release, form = releaseForm(p, rel, r.url);
+  const root = dialog(`Published “${p.title || p.slug}”`, `<div class="stack">
+    <p class="small">Spider Lab pushed the release to <strong>${esc(rel.repo)}</strong> (${esc(String(rel.commit || "").slice(0, 12))}), tagged it <strong>${esc(rel.tag)}</strong>, and added the entry to the research notes.</p>
+    <p class="small">For a DOI, publish the GitHub release for the tag: the form opens filled in, and Zenodo archives the release once you publish it there. A DOI is permanent.</p>
+    <div class="row wrap"><a class="btn primary" href="${esc(form)}" target="_blank" rel="noopener">Create the GitHub release</a>
+      <a class="btn" href="${esc(r.url)}" target="_blank" rel="noopener">Open the entry</a>
+      <a class="btn ghost" href="${esc(rel.url)}" target="_blank" rel="noopener">The tag</a>
+      <button type="button" class="btn ghost" data-relclose>Close</button></div></div>`);
+  $("[data-relclose]", root).onclick = closeDialog;
 }
 ACT.publish = (t) => publishDialog(t.dataset.publish);
 ACT.withdraw = async (t) => {

@@ -38,7 +38,7 @@ from . import formal, improve
 from .config import Config
 from .db import DB
 from .config import commit, commit_paths, git
-from .labs import FORMAT as LAB_FORMAT, blob_bytes, file_clashes, leak_scan, public_readme, publication_road, road_text, steward_workflow
+from .labs import FORMAT as LAB_FORMAT, blob_bytes, file_clashes, github_public, leak_scan, parse_release, public_readme, publication_road, release_gate, road_text, steward_workflow
 
 LIVE = {"starting", "running", "approval"}
 FEED_KINDS = ["user", "assistant", "approval", "turn", "system", "error", "verdict", "handoff", "suggestion"]
@@ -1131,6 +1131,21 @@ class Manager:
             raise ValueError("not ready to publish: " + "; ".join(pub["gate"]))
         if manifest is not None and manifest != pub.get("manifest"):
             raise ValueError("what would go public changed since the dialog showed it: reopen it and read it again")
+        push = None  # (owner, repo, tag, branch) when Publish pushes and tags the release first
+        if (rel := parse_release(pub.get("release"))) and str(pub.get("kind", "result")).lower() in ("result", "note"):
+            # the gate read GitHub's answer from a while ago: ask again now (a tag pushed or deleted, a branch moved)
+            key = (*rel, str(pub.get("release_branch") or "main"))
+            ans = await asyncio.to_thread(labs.releases.check_now, key)
+            if lines := release_gate(pub, lambda _k: ans, pub.get("release_tree_info"), bool((d.get("spec") or {}).get("require_formal"))):
+                raise ValueError("not ready to publish: " + "; ".join(lines))
+            push = key if ans.get("tag") is False else None
+            same = [r for r in self.cfg.repos.values() if f"github.com/{rel[0]}/{rel[1]}".lower() in str(r.get("url", "")).lower().removesuffix(".git")]
+            if same or f"{rel[0]}/{rel[1]}".lower() == str(pc.get("repo") or "").lower():
+                raise ValueError(f"{rel[0]}/{rel[1]} is a lab's research repository or the publication index: a release goes to "
+                                 "the result's own repository")
+        if pc.get("repo") and await asyncio.to_thread(github_public, str(pc["repo"])) is False:
+            raise ValueError(f"{pc['repo']} isn't public on GitHub, so nobody would see it there: make the repository "
+                             "public on GitHub first")
         private = [str(x) for x in ((d.get("lab") or {}).get("private") or [])]
         if ((pc.get("repo") and any(str(pc["repo"]).lower() in str(r.get("url", "")).lower() for r in self.cfg.repos.values()))
                 or any(_same_url(url, r.get("url")) for r in self.cfg.repos.values())):
@@ -1140,6 +1155,8 @@ class Manager:
         work, clone = self._publish_work(pid, pc), self.cfg.dir / "repos" / s["repo"]
         if clash := file_clashes(pub.get("files") or []):  # (the gate says so first; this is the backstop)
             raise ValueError(clash)
+
+        who = pc.get("author") or {}
 
         def run():
             if not (work / ".git").exists():
@@ -1176,17 +1193,102 @@ class Manager:
             head = index.read_text(encoding="utf-8") if index.exists() else "# Research notes\n\nResults from our labs, each with how it was checked.\n"
             head = "".join(x for x in head.splitlines(True) if f"]({folder}/)" not in x)  # its earlier line, if any
             index.write_text(head.rstrip() + f"\n{line}\n", encoding="utf-8")
-            commit_paths(work, [folder, "README.md"], f"Publish: {pub.get('title') or slug}")
+            # the public identity (a GitHub noreply), never the machine's git email
+            commit_paths(work, [folder, "README.md"], f"Publish: {pub.get('title') or slug}", ident=who or None)
             git(work, "push", "-q", "origin", f"HEAD:{branch}")
             return folder
-        async with self._publishing():  # one publish or withdrawal at a time: they share the publishing checkout
+        released = None
+        async with self._publishing():  # one publish or withdrawal at a time: they share the publishing checkouts
+            if push:  # the release first: the index entry links it, so it must exist before the entry does
+                commit = await asyncio.to_thread(self._push_release, pid, d, pub, push)
+                released = {"repo": f"{push[0]}/{push[1]}", "tag": push[2], "commit": commit,
+                            "url": f"https://github.com/{push[0]}/{push[1]}/releases/tag/{push[2]}",
+                            "doi_page": f"https://github.com/{push[0]}/{push[1]}/releases/new?tag={push[2]}"}
+                with contextlib.suppress(Exception):  # the Lab page then shows it released, not "will push"
+                    await asyncio.to_thread(labs.releases.check_now, push)
             folder = await asyncio.to_thread(run)
         link = f"https://github.com/{pc['repo']}/tree/{branch}/{folder}" if pc.get("repo") else f"{url}#{folder}"
         if st := self.steward_of(pid, live=False):
-            self._spawn(self.send(st["id"], f"The director published “{pub.get('title') or slug}” at {link} on {date}. Record it in "
+            rel_note = (f" Spider Lab pushed its release to {released['repo']} ({push[3]} at {commit[:12]}) and tagged it "
+                        f"{released['tag']}: {released['url']}. For a DOI, the director creates the GitHub release from that tag "
+                        "(Zenodo archives releases)." if released else "")
+            self._spawn(self.send(st["id"], f"The director published “{pub.get('title') or slug}” at {link} on {date}.{rel_note} Record it in "
                                             f"{s['path']}/publications/{slug}.md: `status: published` and `url: {link}`. The director posts "
                                             "about it themselves; keep its `## Post` text accurate."))
-        return {"url": link, "folder": folder}
+        return {"url": link, "folder": folder, "release": released}
+
+    def _push_release(self, pid: str, d: dict, pub: dict, key: tuple) -> str:
+        """Publish's release step: the staged `release_tree` goes to the result's own repository as one commit on its
+        branch, on top of `release_base` (nothing for an empty repository), tagged. The commit holds exactly the blobs
+        the gate scanned: each is written with --no-filters and must hash to the same id, and the tree is built from
+        them alone with git plumbing (no working tree, so no line-ending or attribute filter touches a byte). The
+        author is the configured public identity (`publish.author`). Returns the tagged commit."""
+        owner, repo, tag, branch = key
+        pc = self.publish_conf(pid)
+        who = pc.get("author") or {}
+        if not (str(who.get("name") or "").strip() and str(who.get("email") or "").strip()):
+            raise ValueError("Spider Lab's config needs `publish.author` (a name and a GitHub noreply email) before Publish "
+                             "pushes a release")
+        files = (pub.get("release_tree_info") or {}).get("files") or {}
+        if not files:
+            raise ValueError("the record's `release_tree` has no files")
+        url = str(pc.get("release_url") or "https://github.com/{owner}/{repo}.git").format(owner=owner, repo=repo)
+        clone = self.cfg.dir / "repos" / d["spec"]["repo"]
+        work = self.cfg.path("publish") / f"release-{owner}-{repo}.git"
+        env = {**os.environ, "GIT_AUTHOR_NAME": str(who["name"]), "GIT_AUTHOR_EMAIL": str(who["email"]),
+               "GIT_COMMITTER_NAME": str(who["name"]), "GIT_COMMITTER_EMAIL": str(who["email"]), "GIT_TERMINAL_PROMPT": "0"}
+
+        def g(*args, data: bytes | None = None, extra: dict | None = None, check: bool = True) -> str:
+            r = subprocess.run(["git", *args], cwd=str(work), input=data, capture_output=True, env={**env, **(extra or {})}, timeout=600)
+            if check and r.returncode:
+                raise RuntimeError(f"git {args[0]} failed for {owner}/{repo}: {r.stderr.decode(errors='replace').strip()[:300]}")
+            return r.stdout.decode(errors="replace").strip()
+        if not (work / "HEAD").exists():
+            work.parent.mkdir(parents=True, exist_ok=True)
+            git(work.parent, "clone", "-q", "--bare", url, str(work))
+        g("fetch", "-q", "--prune", "origin", "+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*")
+        if g("rev-parse", "--verify", "--quiet", f"refs/tags/{tag}", check=False):
+            raise ValueError(f"{owner}/{repo} already has tag {tag}: refresh the Lab page, and Publish then links it")
+        lines = []
+        for rel_path, (mode, sha) in sorted(files.items()):
+            data = blob_bytes(clone, sha)
+            if data is None or g("hash-object", "-w", "--no-filters", "--stdin", data=data) != sha:
+                raise ValueError(f"release tree: {rel_path} isn't the file the checks passed: refresh the lab and publish again")
+            lines.append(f"{mode} {sha}\t{rel_path}")
+        index = work / "spiderlab-release.index"
+        index.unlink(missing_ok=True)
+        try:
+            g("update-index", "--add", "--index-info", data=("\n".join(lines) + "\n").encode(), extra={"GIT_INDEX_FILE": str(index)})
+            tree = g("write-tree", extra={"GIT_INDEX_FILE": str(index)})
+        finally:
+            index.unlink(missing_ok=True)
+        # (no ^{commit}/^{tree} revision syntax: an MSYS git on PATH strips the braces)
+        head = g("rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", check=False).lower()
+        head_tree, parents = (g("log", "-1", "--format=%T %P", head).split(" ", 1) + [""])[:2] if head else ("", "")
+        base = str(pub.get("release_base") or "").strip().lower()
+        title = str(pub.get("title") or pub.get("slug"))
+        if head and len(base) >= 7 and head.startswith(base):
+            commit = head if head_tree == tree else g("commit-tree", tree, "-p", head, "-m", f"Release {tag}: {title}")
+        elif head and head_tree == tree and (not parents.strip() if not base else
+                                             (len(base) >= 7 and parents.strip().lower().startswith(base) and " " not in parents.strip())):
+            commit = head  # a retry after the branch went out and the tag didn't: the branch holds exactly this release (labs.finished_push)
+        elif head:
+            raise ValueError(f"{owner}/{repo} {branch} is at {head[:12]}, not {base[:12] or 'the commit in release_base'} where "
+                             "the release was staged: restage it on the current branch")
+        elif base:
+            raise ValueError(f"{owner}/{repo} has no {branch} branch, but the release was staged on {base[:12]}")
+        else:
+            commit = g("commit-tree", tree, "-m", f"Release {tag}: {title}")
+        g("tag", "-a", tag, commit, "-m", f"{title} ({tag})")
+        try:
+            if commit != head:
+                g("push", "-q", "origin", f"{commit}:refs/heads/{branch}")
+            g("push", "-q", "origin", f"refs/tags/{tag}")
+        except Exception:
+            g("tag", "-d", tag, check=False)  # the next attempt starts from what GitHub has, not a tag only made here
+            raise
+        g("update-ref", f"refs/heads/{branch}", commit)
+        return commit
 
     async def withdraw(self, pid: str, labs, slug: str) -> dict:
         """Take a published result down: its folder leaves the public repository in one commit (git history keeps the old
@@ -1213,7 +1315,8 @@ class Manager:
             if index.exists():
                 index.write_text("".join(x for x in index.read_text(encoding="utf-8").splitlines(True)
                                          if not any(f"({g.relative_to(work).as_posix()}/)" in x for g in gone)), encoding="utf-8")
-            commit_paths(work, [g.relative_to(work).as_posix() for g in gone] + ["README.md"], f"Withdraw: {slug}")
+            commit_paths(work, [g.relative_to(work).as_posix() for g in gone] + ["README.md"], f"Withdraw: {slug}",
+                         ident=pc.get("author") or None)
             git(work, "push", "-q", "origin", f"HEAD:{branch}")
             return [g.relative_to(work).as_posix() for g in gone]
         async with self._publishing():

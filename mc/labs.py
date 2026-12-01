@@ -20,9 +20,13 @@ import collections
 import json
 import re
 import subprocess
+import threading
 import time
+import urllib.error
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import quote
 
 from . import docs
 from .config import git
@@ -157,6 +161,13 @@ lab/publications/<slug>.md   a result prepared for the director to publish (agen
   claims: [Q-042:C1]          the claims it makes, by question and claim id
   files: [certificates/f0.json, tools/check_f0.py]   from the research repository, published alongside
   novelty_checked: 2026-11-27   the date of the novelty search behind it
+  release: owner/repo@v0.2.0   the result's own public repository (the director creates it, public) and this version's
+                               tag; the published entry links it. A lab that formalizes before publishing needs it, and
+                               the release carries the Lean project unless `formal_exception` says why not
+  release_tree: lab/staging/<slug>/release   the staged folder, laid out exactly as the repository should be: Publish
+                               pushes it as one commit and tags it (nothing to stage once the tag is public)
+  release_base: <commit>       the commit of the repository's main the folder was staged on (leave out for an empty
+                               repository); Publish refuses if main has moved since
   status: draft | ready | published | withdrawn
   url: <the director's published link, recorded after publishing>
   author_email: <for a remark or correction>
@@ -195,6 +206,7 @@ class Labs:
         self._cache: dict[str, tuple[str, dict]] = {}
         self._stranded: dict[str, tuple[float, list]] = {}
         self._snaps: dict[tuple, dict] = {}
+        self.releases = ReleaseCheck()
 
     def spec(self, pid: str) -> dict | None:
         p = self.cfg.projects.get(pid)
@@ -239,7 +251,7 @@ class Labs:
         sha = r.stdout.strip()
         hit = self._cache.get(pid)
         if hit and hit[0] == sha:
-            return hit[1]
+            return self._with_releases(hit[1])
         names = [n for n in git(clone, "ls-tree", "-r", "--name-only", ref, "--", s["path"] + "/").stdout.splitlines()
                  if n.endswith(".md")]
         if not names:
@@ -287,7 +299,10 @@ class Labs:
             p["preview"] = public_readme(p, lab_meta.get("name") or pid, "(publication date)")
             # the README Spider Lab writes carries claim text, who verified each claim and the lab's name: scanned too
             p["gate"] += [f"public README: {x}" for x in leak_scan(p["preview"], private)]
+            if str(p.get("release_tree") or "").strip():  # the staged folder Publish pushes to the result's own repository
+                p["release_tree_info"] = release_tree(clone, [ref, f"origin/{s['base']}"], p["release_tree"], private)
             p["manifest"] = manifest_sha(p)
+            p["gate_base"] = p["gate"]  # what the registry alone decides; _with_releases adds GitHub's answer on each read
         when = git(clone, "log", "-1", "--format=%cI", ref, check=False).stdout.strip()
         out = {"available": True, "spec": s, "sha": sha[:9], "updated": when, "lab": lab_meta, "overview": overview,
                "formal_claims": formal_claims,
@@ -297,7 +312,18 @@ class Labs:
                "publications": sorted(publications, key=lambda p: (["ready", "draft", "published", "withdrawn"].index(str(p.get("status", "draft")).lower())
                                                                    if str(p.get("status", "draft")).lower() in ("ready", "draft", "published", "withdrawn") else 1, p["slug"]))}
         self._cache[pid] = (sha, out)
-        return out
+        return self._with_releases(out)
+
+    def _with_releases(self, d: dict) -> dict:
+        """Each publication's gate with GitHub's current answer about its release (release_gate) and what Publish will
+        do with it (release_plan). Added on every read rather than kept with the registry snapshot: GitHub changes
+        without a registry commit (a repository made public, a tag pushed). A published or withdrawn record is done."""
+        need = bool((d.get("spec") or {}).get("require_formal"))
+        for p in d.get("publications") or []:
+            done = str(p.get("status", "")).lower() in ("published", "withdrawn")
+            p["gate"] = list(p.get("gate_base") or []) + ([] if done else release_gate(p, self.releases.get, p.get("release_tree_info"), need))
+            p["release_plan"] = None if done else release_plan(p, self.releases.get, p.get("release_tree_info"))
+        return d
 
     def snapshot(self, pid: str, when: float | None = None) -> dict | None:
         """The registry as of a time, for the scorecard: each claim's standing, each publication's status and the inbox,
@@ -630,6 +656,305 @@ def formal_gate(pub: dict, questions: list[dict]) -> list[str]:
     return out
 
 
+RELEASE = re.compile(r"^\s*(?:https?://github\.com/)?([A-Za-z0-9][\w.-]*)/([\w.-]+?)(?:\.git)?\s*@\s*(\w[\w./+-]*)\s*$")
+
+
+def parse_release(value) -> tuple[str, str, str] | None:
+    """A record's `release: owner/repo@tag` (the repository may be written as its GitHub URL): its three parts, or None."""
+    m = RELEASE.match(str(value or ""))
+    return (m[1], m[2], m[3]) if m else None
+
+
+def _github(path: str):
+    """GitHub's REST API asked without credentials: the parsed answer, or the HTTP status when it refused."""
+    req = urllib.request.Request("https://api.github.com" + path, headers={"User-Agent": "spiderlab", "Accept": "application/vnd.github+json"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        return e.code
+
+
+def github_public(full: str) -> bool | None:
+    """Whether `owner/repo` is public on GitHub, asked without credentials: True, False (private, or not there at all),
+    None (GitHub didn't answer). publish() refuses a private destination: on 2026-11-30 the configured research-notes
+    was private, so a click would have "published" where nobody could see it."""
+    try:
+        r = _github(f"/repos/{full}")
+    except (OSError, ValueError):
+        return None
+    if r == 404:
+        return False
+    return (r.get("private") is False) if isinstance(r, dict) else None
+
+
+def lean_root(paths) -> str | None:
+    """The folder holding a Lean project among these file paths ("" for the top folder, else "lean/" and the like): a
+    `lean-toolchain`, a lakefile beside it and at least one Lean source in or below it. None when there is none."""
+    paths = set(paths)
+    for p in sorted(paths):
+        if p == "lean-toolchain" or p.endswith("/lean-toolchain"):
+            root = p[:-len("lean-toolchain")]
+            lake = {root + "lakefile.toml", root + "lakefile.lean"} & paths
+            if lake and any(x.startswith(root) and x.endswith(".lean") and x not in lake for x in paths):
+                return root
+    return None
+
+
+def tree_sha(files: dict) -> str:
+    """The git tree id these files make, {path: [mode, blob id]}, computed as git does (no repository touched): what a
+    release commit holds, so a retry can tell that the branch already carries exactly this release."""
+    import hashlib
+
+    def build(entries: dict) -> str:
+        items = []
+        for name, v in entries.items():
+            if isinstance(v, dict):
+                items.append((name + "/", b"40000 " + name.encode() + b"\0" + bytes.fromhex(build(v))))
+            else:
+                items.append((name, f"{v[0]} ".encode() + name.encode() + b"\0" + bytes.fromhex(v[1])))
+        body = b"".join(raw for _, raw in sorted(items, key=lambda x: x[0].encode()))  # git's order: a tree as "name/"
+        return hashlib.sha1(b"tree %d\0" % len(body) + body).hexdigest()
+    root: dict = {}
+    for path, v in files.items():
+        *dirs, name = str(path).split("/")
+        node = root
+        for d in dirs:
+            node = node.setdefault(d, {})
+        node[name] = v
+    return build(root)
+
+
+def github_release(owner: str, repo: str, tag: str, branch: str = "main") -> dict:
+    """What anyone can see of a release on GitHub, asked without credentials: `public` (the repository is), `head` (the
+    branch's commit; "" for an empty repository or no such branch), `tag` (it exists), `lean` (the tag carries a Lean
+    project, lean_root) and `why` when GitHub didn't answer. True/False/"" are answers; None means GitHub didn't say."""
+    out = {"public": None, "head": None, "tag": None, "lean": None, "why": ""}
+
+    def unknown(what: str, r) -> dict:
+        out["why"] = f"GitHub didn't answer about {what} ({f'HTTP {r}' if isinstance(r, int) else r}); Spider Lab asks again in a few minutes"
+        return out
+    try:
+        r = _github(f"/repos/{owner}/{repo}")
+        if r == 404 or (isinstance(r, dict) and r.get("private") is not False):
+            out["public"] = False  # a private repository is a 404 to anyone without credentials
+            return out
+        if not isinstance(r, dict):
+            return unknown(f"{owner}/{repo}", r)
+        out["public"] = True
+        h = _github(f"/repos/{owner}/{repo}/git/ref/heads/{quote(branch, safe='/')}")
+        if isinstance(h, dict):
+            out["head"] = str((h.get("object") or {}).get("sha") or "").lower()
+        elif h in (404, 409):  # no such branch, or an empty repository (409)
+            out["head"] = ""
+        else:
+            return unknown(f"its {branch} branch", h)
+        t = quote(tag, safe="/")
+        ref = _github(f"/repos/{owner}/{repo}/git/ref/tags/{t}")
+        if ref in (404, 409):
+            out["tag"] = False
+            if out["head"]:  # the branch's tree and parents: a push that went out without its tag can be finished
+                c = _github(f"/repos/{owner}/{repo}/git/commits/{out['head']}")
+                if isinstance(c, dict):
+                    out["head_tree"] = str((c.get("tree") or {}).get("sha") or "").lower()
+                    out["head_parents"] = [str(p.get("sha") or "").lower() for p in c.get("parents") or []]
+            return out
+        if not isinstance(ref, dict):
+            return unknown(f"tag {tag}", ref)
+        out["tag"] = True
+        tree = _github(f"/repos/{owner}/{repo}/git/trees/{t}?recursive=1")
+        if not isinstance(tree, dict):
+            return unknown(f"the files at tag {tag}", tree)
+        if lean_root(str(x.get("path")) for x in tree.get("tree") or [] if x.get("type") == "blob") is not None:
+            out["lean"] = True
+        elif tree.get("truncated"):
+            out["why"] = f"tag {tag} is too large for GitHub to list in one answer: its Lean project can't be confirmed"
+        else:
+            out["lean"] = False
+    except (OSError, ValueError) as e:
+        out["why"] = f"GitHub couldn't be reached ({type(e).__name__}); Spider Lab asks again in a few minutes"
+    return out
+
+
+class ReleaseCheck:
+    """GitHub's answer about each named release (github_release), kept a while and refreshed off the caller's thread:
+    the Lab page and the gate read it without waiting on the network (Labs.read runs on the event loop in places). A
+    release whose tag is public is kept six hours, any other answer ten minutes. publish() asks afresh (check_now)
+    before anything goes out. Keys are (owner, repo, tag, branch)."""
+    KEEP_OK, KEEP_OTHER = 6 * 3600, 600
+    ASKING = {"public": None, "head": None, "tag": None, "lean": None, "why": "Spider Lab is asking GitHub about it; look again in a moment"}
+
+    def __init__(self, ask=github_release):
+        self.ask, self._seen, self._busy, self._lock = ask, {}, set(), threading.Lock()
+
+    def check_now(self, key: tuple) -> dict:
+        ans = None
+        try:
+            ans = self.ask(*key)
+            return ans
+        finally:
+            with self._lock:
+                if ans is not None:
+                    self._seen[key] = (time.time(), ans)
+                self._busy.discard(key)
+
+    def get(self, key: tuple) -> dict:
+        with self._lock:
+            hit = self._seen.get(key)
+            fresh = hit is not None and time.time() - hit[0] < (self.KEEP_OK if hit[1].get("tag") is True else self.KEEP_OTHER)
+            start = not fresh and key not in self._busy
+            if start:
+                self._busy.add(key)
+        if start:
+            threading.Thread(target=self._refresh, args=(key,), daemon=True, name="release-check").start()
+        return hit[1] if hit else dict(self.ASKING)
+
+    def _refresh(self, key: tuple):
+        try:
+            self.check_now(key)
+        except Exception as e:  # never leave the release marked busy, or it would never be asked again
+            with self._lock:
+                self._seen[key] = (time.time(), {**self.ASKING, "why": f"the check failed ({type(e).__name__}); Spider Lab asks again in a few minutes"})
+
+
+MAX_RELEASE_FILES, MAX_RELEASE = 5000, 200 * 2**20
+
+
+def _blob_batch(clone: Path, shas: list[str]) -> dict:
+    """Many blobs' bytes in one git process, by id (None for one git doesn't have)."""
+    shas = list(dict.fromkeys(shas))
+    if not shas:
+        return {}
+    p = subprocess.run(["git", "cat-file", "--batch"], cwd=str(clone), input="".join(s + "\n" for s in shas).encode(),
+                       capture_output=True, timeout=600)
+    out, data, i = {}, p.stdout, 0
+    for s in shas:
+        nl = data.index(b"\n", i)
+        head = data[i:nl].decode(errors="replace").split()
+        i = nl + 1
+        if len(head) < 3 or head[1] == "missing":
+            out[s] = None
+            continue
+        size = int(head[2])
+        out[s] = data[i:i + size]
+        i += size + 1
+    return out
+
+
+def release_tree(clone: Path, refs: list[str], path, private: list) -> dict:
+    """A staged release folder in the lab's repository (the record's `release_tree`), exactly as Publish would push it:
+    each file's mode and blob id by its path inside the folder (from the first ref that has the folder), where its Lean
+    project is (lean_root), and what keeps it from going public: the checks a publication's files get (type, size, the
+    leak scan, archives), plus links, submodules and the folder's size."""
+    path = str(path or "").strip().replace("\\", "/").strip("/")
+    out = {"path": path, "files": {}, "lean": None, "problems": []}
+    if not path or ".." in path.split("/"):
+        out["problems"].append(f"`release_tree: {path}` isn't a folder in the lab's repository")
+        return out
+    entries = []
+    for ref in refs:
+        r = subprocess.run(["git", "ls-tree", "-r", "-z", ref, "--", path + "/"], cwd=str(clone), capture_output=True, timeout=120)
+        entries = [e for e in r.stdout.split(b"\0") if e] if r.returncode == 0 else []
+        if entries:
+            break
+    if not entries:
+        out["problems"].append(f"`release_tree: {path}` isn't on the lab's branches yet")
+        return out
+    for e in entries:
+        meta, name = e.split(b"\t", 1)
+        mode, kind, sha = meta.decode().split()
+        rel = name.decode("utf-8", errors="replace")[len(path) + 1:]
+        if kind != "blob" or mode == "120000":
+            out["problems"].append(f"release tree: {rel} is a {'symbolic link' if mode == '120000' else 'submodule'}, which never goes public")
+            continue
+        out["files"][rel] = [mode, sha]
+    if len(out["files"]) > MAX_RELEASE_FILES:
+        out["problems"].append(f"release tree: {len(out['files'])} files, over the {MAX_RELEASE_FILES} a release may hold")
+        return out
+    data = _blob_batch(clone, [sha for _, sha in out["files"].values()])
+    if sum(len(v or b"") for v in data.values()) > MAX_RELEASE:
+        out["problems"].append(f"release tree: over {MAX_RELEASE // 2**20} MB in all")
+    out["problems"] += [f"release tree: {x}" for x in
+                        publication_leaks({"files": list(out["files"])}, private, {rel: data.get(sha) for rel, (_, sha) in out["files"].items()})]
+    out["lean"] = lean_root(out["files"])
+    return out
+
+
+def release_gate(pub: dict, ask, tree: dict | None = None, need_lean: bool = False) -> list[str]:
+    """What keeps a publication's release from going out. Publish does the whole release: it pushes, tags and then links
+    the release from the index (the director's decision, 2026-11-30; the director's part is creating the result's public
+    repository). The record's `release: owner/repo@tag` names the result's own repository. While the tag isn't there,
+    Publish pushes the staged folder `release_tree` as one commit on top of `release_base`, the commit of the branch it
+    was staged on (so it never overwrites work it didn't start from; none for an empty repository), and tags it; once
+    the tag exists, Publish only links it. In a lab that formalizes before publishing (need_lean) the release carries a
+    Lean project (the director's rule, 2026-11-30: every math publication ships its Lean proof unless it is explicitly
+    left out); `formal_exception`, which the director reads in the dialog, is that explicit exclusion. `ask` gives
+    GitHub's answer (ReleaseCheck.get) by (owner, repo, tag, branch); `tree` is release_tree's reading of the folder."""
+    if str(pub.get("kind", "result")).lower() not in ("result", "note"):
+        return []
+    need_lean = need_lean and not str(pub.get("formal_exception") or "").strip()
+    raw = str(pub.get("release") or "").strip()
+    if not raw:
+        return (["this lab's results go public with their Lean proof: name the result's own repository and tag in the "
+                 "record's `release` (owner/repo@tag) and the staged folder Publish pushes in `release_tree`, or say in "
+                 "`formal_exception` why it's left out"] if need_lean else [])
+    rel = parse_release(raw)
+    if not rel:
+        return [f"the record's `release: {raw}` isn't owner/repo@tag"]
+    o, r, t = rel
+    branch = str(pub.get("release_branch") or "main")
+    name, a = f"release {o}/{r} {t}", ask((o, r, t, branch))
+    if a.get("public") is False:
+        return [f"{name}: {o}/{r} isn't public on GitHub (or doesn't exist yet): create it there as a public repository"]
+    if a.get("public") is None or a.get("tag") is None or (a.get("tag") is False and a.get("head") is None):
+        return [f"{name}: {a.get('why') or 'Spider Lab is asking GitHub about it'}"]
+    if a["tag"]:  # released already: Publish links it
+        if need_lean and a.get("lean") is not True:
+            return [f"{name}: " + ("tag is public without a Lean project (a folder with lean-toolchain, a lakefile and Lean "
+                                   "sources)" if a.get("lean") is False else a.get("why") or "its Lean project can't be confirmed yet")]
+        return []
+    if not str(pub.get("release_tree") or "").strip():
+        return [f"{name}: the tag doesn't exist yet: name the staged release folder in the record's `release_tree`, which "
+                "Publish pushes and tags"]
+    out = list((tree or {}).get("problems") or [])
+    if need_lean and (tree or {}).get("files") and (tree or {}).get("lean") is None:
+        out.append("`release_tree` has no Lean project (a folder with lean-toolchain, a lakefile and Lean sources)")
+    base, head = str(pub.get("release_base") or "").strip().lower(), a["head"]
+    if head and finished_push(a.get("head_tree"), a.get("head_parents"), (tree or {}).get("files"), base):
+        return out  # a push that went out without its tag (it died between the two): Publish tags what's there
+    if head and not base:
+        out.append(f"{name}: {o}/{r} {branch} already has commits (now {head[:12]}): name the commit the release was "
+                   "staged on in the record's `release_base`")
+    elif head and not (len(base) >= 7 and head.startswith(base)):
+        out.append(f"{name}: {o}/{r} {branch} is at {head[:12]}, not {base[:12]} where the release was staged: restage it "
+                   f"on the current {branch}")
+    elif not head and base:
+        out.append(f"{name}: {o}/{r} has no {branch} branch yet, but the record says the release was staged on {base[:12]}")
+    return out
+
+
+def finished_push(head_tree, head_parents, files, base: str) -> bool:
+    """Whether a branch already holds exactly this release, pushed on top of `base` (or as the first commit of an empty
+    repository) but never tagged: the release push died between the branch and the tag. Then a retry only tags it."""
+    if not head_tree or head_parents is None or not files:
+        return False
+    if str(head_tree).lower() != tree_sha(files):
+        return False
+    parents = [str(p).lower() for p in head_parents]
+    return parents == [] if not base else (len(base) >= 7 and len(parents) == 1 and parents[0].startswith(base))
+
+
+def release_plan(pub: dict, ask, tree: dict | None) -> dict | None:
+    """What Publish will do with a record's release, for the dialog: push and tag it, or link the tag already public."""
+    rel = parse_release(pub.get("release"))
+    if not rel:
+        return None
+    branch = str(pub.get("release_branch") or "main")
+    a = ask((*rel, branch))
+    return {"repo": f"{rel[0]}/{rel[1]}", "tag": rel[2], "branch": branch, "push": a.get("tag") is False,
+            "files": len((tree or {}).get("files") or {}), "base": str(pub.get("release_base") or "")[:12]}
+
+
 # A Verification line recording a check that passed: it says confirmed, and nothing that means it didn't pass.
 NOT_PASSED = re.compile(r"\b(problems?\s+found|refuted|inconclusive|fail(?:ed|s|ure)?|not\s+(?:yet\s+)?confirmed|unconfirmed|"
                         r"not\s+(?:yet\s+)?(?:passed|checked))\b", re.I)
@@ -841,7 +1166,11 @@ def manifest_sha(pub: dict) -> str:
     each file's git blob. The director's Publish names it, and publish() refuses if the record changed since."""
     import hashlib
     return hashlib.sha256(json.dumps({"slug": pub.get("slug"), "title": pub.get("title"), "readme": pub.get("preview"),
-                                      "files": pub.get("file_blobs") or {}}, sort_keys=True).encode()).hexdigest()[:16]
+                                      "files": pub.get("file_blobs") or {},
+                                      # the release Publish pushes and tags: where, on what, and every file of it
+                                      "release": [pub.get("release"), pub.get("release_branch"), pub.get("release_base"),
+                                                  (pub.get("release_tree_info") or {}).get("files")]},
+                                     sort_keys=True).encode()).hexdigest()[:16]
 
 
 def public_readme(pub: dict, lab_name: str, date: str) -> str:
@@ -853,6 +1182,9 @@ def public_readme(pub: dict, lab_name: str, date: str) -> str:
                   "*Standing: reviewed means checked by one independent reader; reproduced, that its computations were re-run "
                   "independently; formalized, machine-checked; external, confirmed outside the lab. None of this is peer review.*", ""] + [f"- **{c['claim']}** ({c['question']}): {c['text']} *Standing: {c['standing']}; verified by {c['verified_by']}.*"
                                                                for c in infos] + [""]
+    if rel := parse_release(pub.get("release")):  # (no "repo@tag" in the text: the leak scan reads that as an email)
+        o, r, t = rel
+        lines += ["## Release", "", f"The full release, with everything needed to check it: [{o}/{r}, tag {t}](https://github.com/{o}/{r}/tree/{t})", ""]
     if pub.get("files"):
         lines += ["## Files", ""] + [f"- [{Path(str(f)).name}]({Path(str(f)).name})" for f in pub["files"]] + [""]
     return "\n".join(lines)

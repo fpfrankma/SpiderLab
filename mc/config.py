@@ -189,9 +189,9 @@ def scrub_process_env() -> list[str]:
     return removed
 
 
-def git(cwd, *args, check=True, timeout=600) -> subprocess.CompletedProcess:
+def git(cwd, *args, check=True, timeout=600, env=None) -> subprocess.CompletedProcess:
     r = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, timeout=timeout,
-                       encoding="utf-8", errors="replace")
+                       encoding="utf-8", errors="replace", env=env)
     if check and r.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)} failed in {cwd}: {(r.stderr or r.stdout).strip()}")
     return r
@@ -205,9 +205,11 @@ def commit(cwd, message: str):
         git(cwd, *ident, "commit", "-q", "-m", message)
 
 
-def commit_paths(cwd, paths: list[str], message: str) -> bool:
+def commit_paths(cwd, paths: list[str], message: str, ident: dict | None = None) -> bool:
     """Commit exactly these paths (files or folders, relative to cwd) and refuse if anything else ends up staged: what
-    goes public is what was named, never a leftover. Returns whether there was anything to commit."""
+    goes public is what was named, never a leftover. `ident` ({name, email}) is the author and committer, over anything
+    the environment or git config says (a public commit never carries the machine's git email). Returns whether there
+    was anything to commit."""
     present = [p for p in paths if (Path(cwd) / p).exists()]  # a removed path's deletion is already staged (git rm)
     if present:
         git(cwd, "add", "-A", "--", *present)
@@ -218,7 +220,11 @@ def commit_paths(cwd, paths: list[str], message: str) -> bool:
         raise RuntimeError("refusing to commit files nobody named: " + ", ".join(stray[:10]))
     if not staged:
         return False
-    ident = [] if git(cwd, "config", "user.email", check=False).stdout.strip() else \
+    if ident and ident.get("name") and ident.get("email"):
+        who = {f"GIT_{r}_{k}": str(ident[k.lower()]) for r in ("AUTHOR", "COMMITTER") for k in ("NAME", "EMAIL")}
+        git(cwd, "commit", "-q", "-m", message, env={**os.environ, **who})
+        return True
+    flags = [] if git(cwd, "config", "user.email", check=False).stdout.strip() else \
         ["-c", "user.name=Spider Lab", "-c", "user.email=mission-control@localhost"]
-    git(cwd, *ident, "commit", "-q", "-m", message)
+    git(cwd, *flags, "commit", "-q", "-m", message)
     return True

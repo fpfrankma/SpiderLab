@@ -4,12 +4,12 @@ Spider Lab is an orchestration system for running research labs with AI agents. 
 (ChatGPT models) as persistent research sessions. A human director sets the agenda and makes the consequential
 calls; research questions, claims and evidence live in a git-backed registry, not in chat transcripts. Each claim is
 checked by independent agents from a different model family, with proofs formalized in Lean 4 where possible. The
-lab's own operation is measured, so changes to it can be judged against a baseline. Its mathematics lab has published Lean 4 proofs of lower bounds
-on the fractional chromatic number of planar graphs without four-cycles.
+lab's own operation is measured, so changes to it can be judged against a baseline.
 
 It runs on one machine, on the director's own Claude and ChatGPT subscriptions, and is used daily to run two labs: a
-mathematics lab and a computational game-theory lab. One published output so far is a
-[lower bound in extremal graph theory](https://github.com/fpfrankma/fractional-coloring-planar-graphs) (a preliminary release).
+mathematics lab and a computational game-theory lab. The mathematics lab has published
+[Lean 4 proofs of lower bounds on the fractional chromatic number of planar graphs without four-cycles](https://github.com/fpfrankma/fractional-coloring-planar-graphs)
+(a preliminary release), with the Lean project shipped in the release and re-checked by CI on every push.
 
 <a href="docs/demo/spiderlab-demo.mp4"><img src="docs/demo/spiderlab-demo.gif" width="300" alt="A one-minute walkthrough on a phone, from the synthetic demo: a lab's four boxes opening in turn, a question, Sessions, the Advisor answering, Compute"></a>
 
@@ -76,7 +76,8 @@ Spider Lab ───────── persistent state (SQLite + git), scheduli
   - `#print axioms` lists only the three standard axioms.
 
   A separate statement audit, on the other model family, checks that each Lean statement says exactly what its
-  claim says. A lab can require Lean as the last step before anything is published.
+  claim says. A lab can require Lean as the last step before anything is published, and then every release carries
+  its Lean project: the gate confirms on GitHub that the release's tag holds it.
 - **Resource-aware autopilot.** Steps say whether they use tokens, CPU or both. Dispatch paces each subscription
   against an even weekly line, respects concurrency and daily limits, and checks free cores and disk. Idle plan
   capacity becomes the steward's cue to propose new directions to the director, not to invent work.
@@ -86,7 +87,10 @@ Spider Lab ───────── persistent state (SQLite + git), scheduli
   - Decisions reach the director as one-minute briefs with a recommendation, an answer box and "Unclear? Ask".
   - Publication goes through a code-checked gate: claim standings, dated novelty checks, a leak scan for private
     material, and an exact-bytes rule (what goes public is the git blob that passed the scan).
-  - Only a click in the director's browser can publish.
+  - Each result gets its own public repository. Publishing pushes the staged release there as one commit, tags it,
+    and adds an entry to the lab's index that links it; it never overwrites work it didn't start from.
+  - Only a click in the director's browser can publish. A DOI (Zenodo, from the GitHub release) stays the
+    director's click too.
 - **It measures itself** (`mc/scorecard.py`). For each lab, the last 7 days against the 7 before:
   - claims raised or lowered;
   - independent checks and their verdicts;

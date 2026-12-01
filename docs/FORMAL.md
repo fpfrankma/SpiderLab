@@ -122,6 +122,27 @@ Each claim on the Lab page shows three separate marks:
 
 They never stand in for each other.
 
+**The Lean proof ships with the result** (the director's rule, 2026-11-30), in a lab that formalizes before
+publishing. Publish does the whole release; the director's part is creating the result's repository, public.
+
+- The record's `release: owner/repo@tag` names the result's own repository and this version's tag. `release_tree`
+  names the staged folder, laid out exactly as the repository should be. `release_base` names the commit of the
+  repository's main it was staged on; leave it out for an empty repository.
+- The gate asks GitHub without credentials, so only what anyone can see counts. The repository must be public, and its
+  main must still be at `release_base`. The staged folder must pass the same checks as a publication's files and carry
+  a Lean project: a folder with `lean-toolchain`, a lakefile and Lean sources.
+- Publish asks GitHub again at the click. It pushes the folder as one commit on main, holding exactly the blobs the
+  gate scanned (built with git plumbing, so no line-ending filter touches a byte). The commit and tag are authored by
+  `publish.author`, a GitHub noreply identity. Then it tags the commit, and writes the index entry in the lab's
+  publication repository, which links the release.
+- Once the tag is public, Publish only links it, and that tag must carry the Lean project.
+- Publish refuses a publication repository that isn't public, and a release into a lab's research repository or the
+  index.
+- A GitHub release (and with it a Zenodo DOI) is still the director's click on the tag's page.
+
+The record's `formal_exception` is the explicit way to leave Lean out, and the director reads it in the dialog. A lab
+without the switch can still name a release, and Publish pushes and tags it the same way, with no Lean requirement.
+
 ## Known limits
 
 - **Planarity isn't in Mathlib.** A formalization has to define it combinatorially, e.g. a rotation system with

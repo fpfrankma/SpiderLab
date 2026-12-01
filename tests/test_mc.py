@@ -342,6 +342,95 @@ class MCTest(unittest.IsolatedAsyncioTestCase):
         labs._cache.clear()
         self.assertTrue(any(g.startswith("public README: a Spider Lab session id") for g in leaky["gate"]))
         self.assertTrue(any("local file path" in g for g in leaky["gate"]))
+        # (2026-11-30) Publish does the whole release: it pushes the staged folder to the result's own repository as one
+        # commit (exactly the blobs the gate scanned, under the configured public identity), tags it, then adds the
+        # index entry that links it. Once the tag is public, Publish only links it. In a lab that formalizes before
+        # publishing, the release carries a Lean project. A lab without the switch saw none of this (bound's gate above)
+        labwork = self.tmp / "labwork"
+        staged = labwork / "lab" / "staging" / "rel"
+        (staged / "lean" / "Proof").mkdir(parents=True)
+        (staged / "README.md").write_text("The release.\n")
+        (staged / "lean" / "lean-toolchain").write_text("leanprover/lean4:v4.37.0-rc1\n")
+        (staged / "lean" / "lakefile.toml").write_text('name = "proof"\n')
+        (staged / "lean" / "Proof" / "Main.lean").write_text("theorem t : 1 = 1 := rfl\n")
+        (labwork / "lab" / "publications" / "rel.md").write_text(
+            "---\ntitle: A released bound\nkind: result\nclaims: [Q-002:C1]\nnovelty_checked: 2026-11-27\nstatus: ready\n"
+            "release: o/r@v0.2.0\nrelease_tree: lab/staging/rel\n---\n## Public text\nThe release, with its Lean proof.\n")
+        git(labwork, "add", "-A")
+        git(labwork, "commit", "-qm", "a staged release")
+        git(labwork, "push", "-q", "origin", "HEAD:main")
+        self.ctx.projects.clone("proj")
+        dest = self.tmp / "o-r.git"  # the result's own repository, empty as the director creates it
+        git(self.tmp, "init", "-q", "--bare", str(dest))
+        self.ctx.cfg.data["publish"].update(release_url=str(self.tmp / "{owner}-{repo}.git"),
+                                            author={"name": "Lab Director", "email": "1+director@users.noreply.github.com"})
+        conf = self.ctx.cfg.data["projects"]["lab"].setdefault("lab", {})
+        conf["require_formal"] = True
+        labs._cache.clear()
+        gh = {"public": True, "head": "", "tag": False, "lean": None, "why": ""}
+        rel_now = lambda: next(p for p in labs.read("lab")["publications"] if p["slug"] == "rel")  # noqa: E731
+        with mock.patch("mc.labs.formal_gate", return_value=[]), \
+                mock.patch.object(labs.releases, "get", side_effect=lambda key: gh), \
+                mock.patch.object(labs.releases, "check_now", side_effect=lambda key: gh):
+            self.assertEqual(rel_now()["gate"], [])
+            self.assertEqual((rel_now()["release_plan"]["push"], rel_now()["release_plan"]["files"]), (True, 4))
+            bound = next(p for p in labs.read("lab")["publications"] if p["slug"] == "bound")
+            self.assertTrue(any("`release`" in g for g in bound["gate"]))  # bound names no release
+            gh["public"] = False
+            with self.assertRaises(ValueError) as refused:
+                await self.m.publish("lab", labs, "rel", True)
+            self.assertIn("create it there as a public repository", str(refused.exception))  # asked afresh at the click
+            gh["public"] = True
+            rel_out = await self.m.publish("lab", labs, "rel", True, manifest=rel_now()["manifest"])
+            self.assertEqual(rel_out["release"]["tag"], "v0.2.0")
+            pushed = git(self.tmp, "--git-dir", str(dest), "rev-parse", "main").strip()
+            self.assertEqual(git(self.tmp, "--git-dir", str(dest), "rev-list", "-n", "1", "v0.2.0").strip(), pushed)
+            self.assertEqual(sorted(git(self.tmp, "--git-dir", str(dest), "ls-tree", "-r", "--name-only", "main").split()),
+                             ["README.md", "lean/Proof/Main.lean", "lean/lakefile.toml", "lean/lean-toolchain"])
+            clone = self.ctx.cfg.dir / "repos" / "proj"
+            self.assertEqual(git(self.tmp, "--git-dir", str(dest), "rev-parse", "main:lean/Proof/Main.lean").strip(),
+                             git(clone, "rev-parse", "origin/main:lab/staging/rel/lean/Proof/Main.lean").strip())  # byte for byte
+            self.assertEqual(git(self.tmp, "--git-dir", str(dest), "log", "-1", "--format=%an <%ae>", "main").strip(),
+                             "Lab Director <1+director@users.noreply.github.com>")  # the public identity, not the machine's
+            readme = git(self.tmp, "--git-dir", str(public), "show", f"main:{rel_out['folder']}/README.md")
+            self.assertIn("[o/r, tag v0.2.0](https://github.com/o/r/tree/v0.2.0)", readme)  # the index entry links it
+            self.assertEqual(git(self.tmp, "--git-dir", str(public), "log", "-1", "--format=%ae", "main").strip(),
+                             "1+director@users.noreply.github.com")
+            # (2026-11-30) a push that died between the branch and the tag: the gate lets the retry through (the
+            # branch holds exactly the staged tree, as the first commit of the once-empty repository), and Publish only
+            # tags it, with no second commit
+            from mc.labs import tree_sha
+            self.assertEqual(tree_sha(rel_now()["release_tree_info"]["files"]),
+                             git(self.tmp, "--git-dir", str(dest), "log", "-1", "--format=%T", "main").strip())  # git's own tree id
+            git(self.tmp, "--git-dir", str(dest), "tag", "-d", "v0.2.0")
+            gh.update(head=pushed, head_tree=git(self.tmp, "--git-dir", str(dest), "log", "-1", "--format=%T", "main").strip(),
+                      head_parents=[])
+            self.assertEqual(rel_now()["gate"], [])
+            gh["head_tree"] = "0" * 40
+            self.assertTrue(any("release_base" in g for g in rel_now()["gate"]))  # anything else on the branch: refused
+            gh["head_tree"] = git(self.tmp, "--git-dir", str(dest), "log", "-1", "--format=%T", "main").strip()
+            await self.m.publish("lab", labs, "rel", True)
+            self.assertEqual(git(self.tmp, "--git-dir", str(dest), "rev-parse", "main").strip(), pushed)  # no new commit
+            self.assertEqual(git(self.tmp, "--git-dir", str(dest), "rev-list", "-n", "1", "v0.2.0").strip(), pushed)  # tagged
+            for k in ("head_tree", "head_parents"):
+                gh.pop(k)
+            # once the tag is public, Publish only links it; a later release staged without its base is refused
+            gh.update(tag=True, lean=True, head=pushed)
+            self.assertFalse(rel_now()["release_plan"]["push"])
+            await self.m.publish("lab", labs, "rel", True)
+            self.assertEqual(git(self.tmp, "--git-dir", str(dest), "rev-parse", "main").strip(), pushed)  # nothing pushed
+            gh.update(tag=False, lean=None)
+            self.assertTrue(any("`release_base`" in g for g in rel_now()["gate"]))
+            with self.assertRaises(ValueError):
+                await self.m.publish("lab", labs, "rel", True)
+        conf.pop("require_formal")
+        labs._cache.clear()
+        # (2026-11-30) a destination that isn't public on GitHub is refused: publishing there would reach nobody
+        self.ctx.cfg.data["publish"] = {"url": str(public), "repo": "spider-test/notes", "branch": "main"}
+        with mock.patch("mc.core.github_public", return_value=False), self.assertRaises(ValueError) as private_dest:
+            await self.m.publish("lab", labs, "bound", True)
+        self.assertIn("isn't public on GitHub", str(private_dest.exception))
+        self.ctx.cfg.data["publish"] = {"url": str(public), "branch": "main"}
         sib = work / "lab" / "2026-01-01-lower-bound"  # another publication whose name ends in this one's
         sib.mkdir(parents=True, exist_ok=True)
         (sib / "README.md").write_text("A lower bound.\n")
@@ -1931,6 +2020,95 @@ class MCTest(unittest.IsolatedAsyncioTestCase):
         self.m._lab_check_done(self.ctx.db.session(sid3))  # a recurring rule isn't a job of its own: it hands back
         await self.until(lambda: self.ctx.db.session(sid3)["verdict"] == "confirmed")
         self.assertEqual(ran, [sid3])
+
+    async def test_release_rules(self):
+        """(2026-11-30) Publish does the whole release: the record's `release` names the result's own repository and tag,
+        and while the tag isn't there Publish pushes the staged `release_tree` on top of `release_base` and tags it. In a
+        lab that formalizes before publishing, the release carries a Lean project unless `formal_exception` says why
+        not. GitHub's answer (asked without credentials) is cached and asked off the caller's thread. The README links
+        the release without an "@", which the leak scan would read as an email."""
+        import mc.labs as L
+        from mc.labs import ReleaseCheck, github_release, lean_root, leak_scan, parse_release, public_readme, release_gate
+        self.assertEqual(parse_release("someone/fractional-coloring-planar-graphs@v0.2.0"),
+                         ("someone", "fractional-coloring-planar-graphs", "v0.2.0"))
+        self.assertEqual(parse_release("https://github.com/o/r.git @ v1"), ("o", "r", "v1"))
+        self.assertIsNone(parse_release("o/r"))
+        self.assertEqual(lean_root(["README.md", "lean/lean-toolchain", "lean/lakefile.toml", "lean/P/Main.lean"]), "lean/")
+        self.assertIsNone(lean_root(["lean/lean-toolchain", "lean/lakefile.toml"]))  # no Lean sources: not a project
+        gh = {"public": True, "head": "", "tag": False, "lean": None, "why": ""}
+        ask = lambda key: gh  # noqa: E731
+        lean_tree = {"files": {"lean/lean-toolchain": ["100644", "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"]}, "lean": "lean/", "problems": []}
+        pub = {"claims": ["Q-9:C1"]}
+        self.assertIn("`release`", release_gate(pub, ask, None, True)[0])  # a Lean lab names its release
+        self.assertEqual(release_gate(pub, ask, None, False), [])  # any other lab needn't
+        self.assertEqual(release_gate({**pub, "formal_exception": "withheld until the paper's review"}, ask, None, True), [])
+        self.assertEqual(release_gate({**pub, "kind": "remark"}, ask, None, True), [])  # private to the authors
+        self.assertIn("isn't owner/repo@tag", release_gate({**pub, "release": "just-a-name"}, ask, None, True)[0])
+        pub["release"] = "o/r@v0.2.0"
+        self.assertIn("`release_tree`", release_gate(pub, ask, None, True)[0])  # no tag yet and nothing staged to push
+        pub["release_tree"] = "lab/staging/r"
+        self.assertEqual(release_gate(pub, ask, lean_tree, True), [])  # an empty repository: Publish pushes and tags
+        self.assertIn("no Lean project", release_gate(pub, ask, {**lean_tree, "lean": None}, True)[0])
+        self.assertEqual(release_gate(pub, ask, {**lean_tree, "lean": None}, False), [])  # not a Lean lab
+        self.assertEqual(release_gate(pub, ask, {**lean_tree, "problems": ["release tree: x: an email address"]}, True),
+                         ["release tree: x: an email address"])
+        gh["head"] = "e8ba057f74dea940f6076049c1045940270e696f"
+        self.assertIn("`release_base`", release_gate(pub, ask, lean_tree, True)[0])  # never over work it didn't start from
+        pub["release_base"] = "e8ba057"
+        self.assertEqual(release_gate(pub, ask, lean_tree, True), [])
+        pub["release_base"] = "1234567"
+        self.assertIn("restage it", release_gate(pub, ask, lean_tree, True)[0])  # the branch moved since staging
+        from mc.labs import tree_sha
+        gh.update(head="f" * 40, head_tree=tree_sha(lean_tree["files"]), head_parents=["1234567" + "0" * 33])
+        self.assertEqual(release_gate(pub, ask, lean_tree, True), [])  # pushed on its base without its tag: a retry tags it
+        gh["head_parents"] = ["9" * 40]
+        self.assertIn("restage it", release_gate(pub, ask, lean_tree, True)[0])  # the same files on another base: no
+        for k in ("head_tree", "head_parents"):
+            gh.pop(k)
+        gh.update(tag=True, lean=True)
+        self.assertEqual(release_gate(pub, ask, None, True), [])  # released already: Publish links it
+        gh["lean"] = False
+        self.assertIn("without a Lean project", release_gate(pub, ask, None, True)[0])
+        self.assertEqual(release_gate(pub, ask, None, False), [])
+        gh.update(public=False)
+        self.assertIn("create it there as a public repository", release_gate(pub, ask, None, True)[0])
+        self.assertIn("asking GitHub", release_gate(pub, lambda key: dict(ReleaseCheck.ASKING), None, True)[0])
+        api: dict = {}
+        old, L._github = L._github, (lambda path: api.get(path, 404))
+        try:
+            self.assertFalse(github_release("o", "r", "v1")["public"])  # a private repository is a 404 to anyone
+            api["/repos/o/r"] = {"private": False}
+            api["/repos/o/r/git/ref/heads/main"] = 409  # an empty repository
+            self.assertEqual({k: v for k, v in github_release("o", "r", "v1").items() if k != "why"},
+                             {"public": True, "head": "", "tag": False, "lean": None})
+            api["/repos/o/r/git/ref/heads/main"] = {"object": {"sha": "ABC1234"}}
+            api["/repos/o/r/git/ref/tags/v1"] = {"ref": "refs/tags/v1"}
+            api["/repos/o/r/git/trees/v1?recursive=1"] = {"tree": [{"path": "paper.pdf", "type": "blob"},
+                                                                   {"path": "lean/lean-toolchain", "type": "blob"}]}
+            self.assertEqual((github_release("o", "r", "v1")["head"], github_release("o", "r", "v1")["lean"]), ("abc1234", False))
+            api["/repos/o/r/git/trees/v1?recursive=1"]["tree"] += [{"path": "lean/lakefile.toml", "type": "blob"},
+                                                                    {"path": "lean/Proof/Main.lean", "type": "blob"}]
+            self.assertTrue(github_release("o", "r", "v1")["lean"])
+            api["/repos/o/r"] = 403
+            self.assertIsNone(github_release("o", "r", "v1")["public"])  # rate-limited: not an answer
+            self.assertIsNone(L.github_public("o/r"))
+            self.assertFalse(L.github_public("o/private-notes"))
+            api["/repos/o/r"] = {"private": False}
+            self.assertTrue(L.github_public("o/r"))
+        finally:
+            L._github = old
+        asked = []
+        rc = ReleaseCheck(ask=lambda *key: asked.append(key) or {"public": True, "tag": True})
+        self.assertIsNone(rc.get(("o", "r", "v1", "main"))["public"])  # answers at once, asks in the background
+        await self.until(lambda: rc.get(("o", "r", "v1", "main"))["public"] is True)
+        self.assertEqual(asked, [("o", "r", "v1", "main")])  # once, then kept
+        broken = ReleaseCheck(ask=lambda *key: 1 / 0)
+        broken.get(("o", "r", "v1", "main"))
+        await self.until(lambda: "failed" in broken.get(("o", "r", "v1", "main"))["why"])  # doesn't stay "asking"
+        readme = public_readme({"slug": "x", "title": "T", "release": "o/fractional-coloring@v0.2.0",
+                                "sections": {"Public text": "Hi."}}, "Lab", "2026-11-30")
+        self.assertIn("[o/fractional-coloring, tag v0.2.0](https://github.com/o/fractional-coloring/tree/v0.2.0)", readme)
+        self.assertEqual(leak_scan(readme, []), [])
 
     async def test_formal_rules(self):
         """The kernel check's rules that don't need Lean: what counts as cheating in a source (prose doesn't), the pins,
